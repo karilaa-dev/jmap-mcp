@@ -201,3 +201,29 @@ fieldset label {
 label:has(:checked) {
   background: var(--tone);
 }
+main:has(article) {
+  max-width: 46rem;
+}
+dl {
+  font-size: 0.92rem;
+  margin-bottom: 1.6rem;
+}
+dl div {
+  display: grid;
+  grid-template-columns: 4rem 1fr;
+}
+dt {
+  color: var(--muted);
+}
+dd {
+  margin: 0;
+}
+article {
+  border-top: 1px solid var(--line);
+  padding-top: 1.25rem;
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+article + section li {
+  padding-bottom: 1rem;
+}

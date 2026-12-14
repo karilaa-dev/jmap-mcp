@@ -1,6 +1,6 @@
 # JMAP Mail for ChatGPT
 
-Connect ChatGPT or another MCP client to your JMAP email accounts. Search across inboxes, read threads, and reply from the address that received a message. JMAP Mail uses Streamable HTTP and OAuth with PKCE. The server and tests run on Bun 1.4.5 and have been tested with Stalwart 1.3.0.
+Connect ChatGPT or another MCP client to your JMAP email accounts. Search across inboxes, review conversations, edit drafts, and reply with attachments from the address that received a message. Subscribe to new mail in supported ChatGPT conversations. JMAP Mail uses Streamable HTTP and OAuth with PKCE. The server and tests run on Bun 1.4.5 and have been tested with Stalwart 1.3.0.
 
 **Each deployment has one owner.** Sign in to the account dashboard with your primary login on the first configured provider. You can then link other accounts through separate OAuth sign-ins. JMAP Mail uses the primary JMAP Mail account for each login. Shared mailboxes available through the same JMAP session are not linked automatically.
 
@@ -67,6 +67,12 @@ Open `https://mcp.example.com/accounts` and sign in with Stalwart. The first sig
 
 Each individual connection can access only its selected account. The `get_profile` tool returns a stable profile ID and advertises `openai/profile` metadata. See OpenAI's guides to [connecting a custom MCP server](https://developers.openai.com/plugins/deploy/connect-chatgpt/) and [supporting multiple accounts](https://developers.openai.com/plugins/build/auth/#support-multiple-accounts).
 
+### Upgrading to 0.3.0
+
+Keep the database, encryption key, Stalwart OAuth client, permissions, and deployment settings. Check that `GET /healthz` reports version `0.3.0`. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **JMAP Mail → Refresh**, review the updated tools, and start a new conversation. See [OpenAI's refresh instructions](https://developers.openai.com/plugins/deploy/connect-chatgpt/#refresh-metadata).
+
+The server now advertises 17 tools and the `email.received` event. **Refresh before sending.** The `send_draft` tool requires the exact `draftVersion` from the saved draft. Existing drafts can be reviewed with `read_email` to get this value. An existing read-only connection remains read-only.
+
 ### Upgrading from 0.1.x
 
 Keep your existing database, encryption key, public URL, and Stalwart client. The two OAuth connections serve different purposes.
@@ -103,20 +109,53 @@ Ask ChatGPT to “Show my email accounts.” In the widget, select **Add account
 - “List my email accounts and the addresses I can send from.”
 - “Find unread emails from the past week across all accounts. Group them by account.”
 - “Show me the thread and draft a reply from the address that received the message. Save it as a draft.”
-- “Show me the sender, recipients, and draft text before sending.”
+- “Attach the PDF I just uploaded to my latest draft. Keep its existing attachments and show me the result before sending.”
+- “Forward this thread’s last message with its attachments to Alex. Save it as a draft.”
+- “Summarize the five most recent conversations and give me a private link to each message.”
+- “When new mail from billing@example.com arrives in my work inbox, notify me with a link. Do not reply.”
 
 ## MCP tools
 
-| Tool                           | What it does                                                                                                                                      |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_profile`, `list_accounts` | Show the connection profile, available accounts, permissions, and current sender identities.                                                      |
-| `list_mailboxes`               | List folders, their roles, and message counts.                                                                                                    |
-| `search_emails`                | Search by text, subject, date, folder, sender, recipient, attachment presence, or read status. Results are paginated separately for each account. |
-| `read_email`, `get_thread`     | Read a message, find matching reply addresses, or review a thread without marking messages as read.                                               |
-| `get_attachment`               | Retrieve an attachment up to 512 KiB using `emailId` and `blobId`.                                                                                |
-| `update_email`                 | Mark a message as read or unread, add or remove a star, or move it to a single folder.                                                            |
-| `create_draft`                 | Create a plain-text draft or a threaded reply with `In-Reply-To` and `References` headers.                                                        |
-| `send_draft`                   | Check the sender, subject, and all recipients against the saved draft before submitting it for delivery.                                          |
+| Tool                                           | What it does                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_profile`, `list_accounts`                 | Show the authenticated profile, linked accounts, permissions, and current sender identities.                                                    |
+| `list_mailboxes`                               | List folders, their roles, and message counts.                                                                                                  |
+| `search_emails`                                | Search by text, body, subject, date, folder, sender, To, Cc, Bcc, attachment presence, star, or read status. Results are paginated per account. |
+| `read_email`, `get_thread`                     | Read a message with attachment details or get a page of thread summaries. Reading leaves the read flag unchanged.                               |
+| `batch_read_email`, `batch_read_email_threads` | Read up to ten messages or five threads with text per call. Thread pages include up to six messages per conversation.                           |
+| `get_attachment`                               | Get original file bytes, a supported image, short text, or a private download link.                                                             |
+| `changes_since`                                | Get a per-account checkpoint and retrieve subsequent creates, updates, and deletions.                                                           |
+| `update_email`, `batch_update_emails`          | Mark messages read or unread, toggle stars, or move to one folder. Batch changes require up to 40 explicit IDs and report individual failures.  |
+| `list_drafts`                                  | Find saved drafts in the Drafts folder.                                                                                                         |
+| `create_draft`, `update_draft`                 | Save or edit a plain-text draft with optional files. Replies preserve threading headers.                                                        |
+| `forward_email`                                | Prepare a forward with the original text and files or attach the complete original message as an `.eml` file.                                   |
+| `send_draft`                                   | Verify the exact reviewed message version, sender, subject, and all recipients before submission.                                               |
+
+### Attachments and private links
+
+Upload a file in the conversation, then ask ChatGPT to attach it. Draft tools accept [ChatGPT file inputs](https://developers.openai.com/plugins/reference/#define-file-inputs) in `files`. The server fetches the temporary direct HTTPS file and uploads its bytes to the selected JMAP account. To reuse an existing attachment within that account, pass `attachments` with pairs of `emailId` and `blobId` from `read_email`. The server verifies each attachment belongs to the specified message.
+
+- Each draft can include up to ten files totaling 25 MiB before MIME encoding. A provider may enforce smaller file or message limits. File downloads are limited to 25 MiB each.
+- `get_attachment` defaults to `auto`. It returns short text inline, common images as MCP images, and other files as embedded MCP resources. Use `format: "file"` for original bytes or `format: "link"` to avoid a large tool result. File rendering and tool response limits depend on the client.
+- Message and file links open on the JMAP Mail host. They require the owner's browser session and return to the requested item after sign-in. Links contain no credentials. The reader displays escaped text and loads no remote email content.
+- `forward_email` defaults to quoting the original text and copying attachments. With `asAttachment: true`, the entire original message is attached, including its raw headers. Check the headers for private information before sharing.
+
+### Reviewing and editing drafts
+
+1. Find a draft with `list_drafts`. Pass its ID to `read_email` to inspect the sender, To, Cc, Bcc, subject, body, files, and `draftVersion`.
+2. Pass the ID and version to `update_draft` with just the desired changes. Omitted fields stay in place. New files are appended. Use `keepAttachmentIds` to select existing blob IDs to keep, or an empty array to remove all existing attachments. Edit rich-text drafts in your mail client to preserve their formatting.
+3. Review the **new email ID and version** after every edit. [JMAP message content is immutable](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.6). JMAP Mail creates and checks the replacement before removing the previous draft with a state precondition. If another change prevents cleanup, both drafts may remain. Check the returned warning and Drafts folder.
+4. Confirm the exact sender, recipients, text and files before calling `send_draft`. Its version binds the account, email ID and complete message blob, including attachments. Forwarding and editing never submit mail.
+
+### New mail and scheduled checks
+
+In an eligible cloud conversation, ask ChatGPT to monitor one linked inbox. [MCP Events](https://developers.openai.com/plugins/build/mcp-events/) availability depends on the client and workspace. Each `email.received` subscription requires an `accountId` and can filter by an exact `from` address. The sender filter matches the From header, which does not prove the sender's identity. Ask ChatGPT to stop monitoring to unsubscribe.
+
+JMAP Mail checks JMAP changes every 30 seconds while subscribed. It reports newly created messages still in the Inbox at check time. Moving existing messages, marking them read, and saving drafts do not produce new-mail alerts. The server verifies the public HTTPS callback and signs deliveries. Events contain opaque account, email and thread IDs, a private message link, and event metadata. The client can request content separately. No monitoring begins on installation.
+
+The encrypted database stores up to 20 subscriptions, signing secrets, checkpoints, and pending event IDs and links. Clients renew subscriptions before expiry, typically within 24 hours. Revoking the connection or unlinking the account stops delivery. Transient failures receive up to five attempts with the same event ID. Delivery can be delayed or missed if the provider discards change history, the client stops renewing, or delivery fails repeatedly. There is no event replay.
+
+For a scheduled check, use `changes_since` once without a cursor. Keep the returned cursor per account, then pass it to subsequent calls. Process every page while `hasMoreChanges` is true and save the latest cursor. Changes cover **all folders**. Use `mailboxIds` from each summary and the Inbox ID from `list_mailboxes` to identify new inbox mail. If `resetRequired` is true, use `search_emails` to recover missed messages and continue from the returned checkpoint. The client must supply the schedule and store the cursor.
 
 ### Sender aliases
 
@@ -126,11 +165,11 @@ Recipient searches use message headers. For replies, `matchingIdentities` lists 
 
 ## Permissions and data
 
-- `mail.read` allows reading messages and attachments. `mail.write` allows creating drafts, changing flags, and moving messages. `mail.send` allows sending saved drafts. To let the agent draft replies for your review, leave sending disabled.
+- `mail.read` allows reading messages and attachments and subscribing to new mail. `mail.write` allows creating and editing drafts with files, changing flags, and moving messages. `mail.send` allows sending saved drafts. To let the agent draft replies for your review, leave sending disabled.
 - JMAP Mail flags sending as an external action and instructs the agent to ask for confirmation. The dashboard does not prompt separately for each message. If the result is unclear, check your Sent folder before taking further action. JMAP Mail blocks repeat attempts for the same draft for up to seven days.
 - OAuth codes are single-use. The server rotates MCP refresh tokens on use. Your password stays with your mail provider. JMAP Mail encrypts account details, profiles, client registrations, and grants in SQLite. It sends query results to the selected MCP client and does not cache message bodies.
 - At `/accounts`, you can disconnect an account or revoke all MCP permissions. Disconnecting an account deletes its locally stored tokens. To revoke access at the provider as well, remove the authorization in the provider's connected app settings. Signing out of the dashboard ends only the browser session.
-- Restrict access to proxy logs. Keep OAuth callback parameters, Authorization headers, and request bodies out of the logs. For backups, take a consistent SQLite snapshot including the write-ahead log (WAL), or stop the service before copying the volume.
+- Restrict access to proxy logs. Keep OAuth callback parameters, private message paths, Authorization headers, temporary file URLs, webhook secrets, and request bodies out of the logs. For backups, take a consistent SQLite snapshot including the write-ahead log (WAL), or stop the service before copying the volume.
 
 ## Other JMAP providers and MCP clients
 
@@ -179,6 +218,6 @@ bun test
 bun run test:stalwart
 ```
 
-The Stalwart integration test requires Docker. It starts a temporary Stalwart 1.3.0 instance on a random local port, creates two accounts under `example.test`, and signs in through the OAuth login form API. The MCP client checks profile isolation, token refresh, delivery between aliases, message reading, and reply drafts. The test removes the container when it finishes. No personal credentials are required.
+The Stalwart integration test requires Docker. It starts a temporary Stalwart 1.3.0 instance on a random local port, creates two accounts under `example.test`, and signs in through the OAuth login form API. The MCP client checks profile isolation, token refresh, delivery between aliases, attachment round trips, versioned edits, forwarding, batch operations, change checkpoints and signed notifications. ChatGPT file downloads and webhook responses use test fixtures. The test removes the container when it finishes. No personal credentials are required.
 
 Run `TEST_CHATGPT_CIMD=1 bun run test:stalwart` to use the live ChatGPT client document for the first connection and DCR for the second. Only the public metadata fetch goes to ChatGPT. The OAuth client and both mailboxes run locally.

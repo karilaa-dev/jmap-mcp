@@ -1,4 +1,5 @@
 import { test, expect } from 'bun:test'
+import { hook, rpc, notificationReceiver, checkEvent } from './events.mjs'
 import { lab } from './lab.mjs'
 import { start, unusedPort } from './flow.mjs'
 
@@ -7,7 +8,19 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
   const env = await lab('http://127.0.0.1:' + port + '/oauth/callback')
   let service
   try {
-    service = await start(env.base, port)
+    const fileBytes = Buffer.alloc(800 * 1024, 42)
+    const file = {
+      download_url: 'https://files.example.test/upload',
+      file_id: 'file_1',
+      file_name: 'report.pdf',
+      mime_type: 'application/pdf',
+    }
+    const receiver = notificationReceiver()
+    service = await start(env.base, port, undefined, async (url, post) => {
+      if (post) return receiver.post(url, post)
+      expect(url).toBe(file.download_url)
+      return new Response(fileBytes)
+    })
     const loginServer = async (url, user) => {
       expect(url.origin).toBe(env.base)
       const response = await fetch(env.base + '/api/auth', {
@@ -69,14 +82,44 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       service.db.put('account', a.id, a)
       const { mailboxes } = await call('list_mailboxes', { accountId: a.id })
       expect(mailboxes.length).toBeGreaterThan(2)
-      const draft = await call('create_draft', {
+      const checkpoint = await call('changes_since', { accountId: bob.accountId })
+      const sub = hook(bob.accountId, alias.email)
+      const subscription = (await rpc(service.base, tokens.access_token)('events/subscribe', sub)).result
+      expect(subscription.id).toBeString()
+      const first = await call('create_draft', {
+        files: [file],
         accountId: a.id,
         identityId: alias.id,
         to: ['bob-alias@example.test'],
         body: 'Checking local delivery — sent from an alias.',
         subject: 'Hello from JMAP',
       })
+      const drafts = await call('list_drafts', { accountId: a.id })
+      expect(drafts.messages.map((m) => m.id)).toEqual([first.emailId])
+      expect(first.attachments[0].name).toBe('report.pdf')
+      expect(first.attachments[0].size).toBe(fileBytes.length)
+      const draft = await call('update_draft', {
+        accountId: a.id,
+        emailId: first.emailId,
+        draftVersion: first.draftVersion,
+        body: 'Checking local delivery — edited.',
+      })
+      expect(draft.warning).toBeUndefined()
+      expect(draft.attachments[0].size).toBe(fileBytes.length)
+      expect(draft.draftVersion).not.toBe(first.draftVersion)
+      expect(draft.emailId).not.toBe(first.emailId)
+      expect((await call('list_drafts', { accountId: a.id })).messages.map((m) => m.id)).toEqual([
+        draft.emailId,
+      ])
       const { status: _, ...envelope } = draft
+      expect(
+        (
+          await client.callTool({
+            name: 'send_draft',
+            arguments: { ...envelope, draftVersion: first.draftVersion },
+          })
+        ).isError,
+      ).toBeTrue()
       expect((await call('read_email', { accountId: a.id, emailId: draft.emailId })).email.body).toContain(
         'Checking local delivery —',
       )
@@ -90,20 +133,74 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       expect(match?.from[0].email).toBe('alice-alias@example.test')
       const read = { accountId: bob.accountId, emailId: match.id }
       const received = (await call('read_email', read)).email
-      expect(received.body).toContain('Checking local delivery —')
+      expect(received.body).toContain('Checking local delivery — edited.')
+      await service.events.tick()
+      expect(receiver.state.events).toHaveLength(1)
+      expect(receiver.state.events[0].payload.data.emailId).toBe(match.id)
+      checkEvent(receiver.state.events[0], subscription.id, sub.delivery.secret)
+      const delta = await call('changes_since', { accountId: bob.accountId, cursor: checkpoint.cursor })
+      expect(delta.created).toContain(match.id)
+      expect(delta.messages[0].url).toBe(received.url)
+      const folder = await call('batch_read_email_threads', {
+        accountId: bob.accountId,
+        threadIds: [match.threadId],
+      })
+      expect(folder.threads[0].messages[0].body).toBe(received.body)
+      expect(
+        (await call('batch_read_email', { accountId: bob.accountId, emailIds: [match.id] })).messages[0].body,
+      ).toBe(received.body)
+      expect((await service.page(received.url)).text).toContain('Checking local delivery')
+      const blobId = received.attachments[0].blobId
+      const fileResult = await client.callTool({ name: 'get_attachment', arguments: { ...read, blobId } })
+      expect(fileResult.content[1].type).toBe('resource')
+      expect(Buffer.from(fileResult.content[1].resource.blob, 'base64').equals(fileBytes)).toBeTrue()
+      expect((await service.page(fileResult.structuredContent.downloadUrl)).text.length).toBe(
+        fileBytes.length,
+      )
+      const sending = {
+        accountId: bob.accountId,
+        identityId: received.matchingIdentities[0].id,
+        to: [alias.email],
+      }
+      const forward = await call('forward_email', { ...sending, emailId: match.id, body: 'Please check.' })
+      expect(forward.attachments[0].size).toBe(fileBytes.length)
+      expect(
+        (await call('read_email', { accountId: bob.accountId, emailId: forward.emailId })).email.body,
+      ).toContain('Checking local delivery')
+      const eml = await call('forward_email', { ...sending, emailId: match.id, asAttachment: true })
+      expect(eml.attachments[0].type).toBe('message/rfc822')
+      const clean = await call('update_draft', {
+        accountId: bob.accountId,
+        emailId: forward.emailId,
+        draftVersion: forward.draftVersion,
+        keepAttachmentIds: [],
+      })
+      expect(clean.attachments).toHaveLength(0)
       expect(received.matchingIdentities[0].email).toBe('bob-alias@example.test')
       expect((await call('get_thread', { accountId: bob.accountId, threadId: match.threadId })).total).toBe(1)
       expect((await call('update_email', { ...read, seen: true })).updated).toBe(true)
+      const batch = await call('batch_update_emails', {
+        accountId: bob.accountId,
+        emailIds: [match.id, eml.emailId],
+        flagged: true,
+      })
+      expect(batch.updated).toHaveLength(2)
+      const starred = await call('search_emails', { accountId: bob.accountId, flagged: true, unread: false })
+      expect(starred.groups[0].messages).toHaveLength(2)
+      await service.events.tick()
+      expect(receiver.state.events).toHaveLength(1)
       const reply = await call('create_draft', {
         accountId: bob.accountId,
         identityId: received.matchingIdentities[0].id,
         to: [alias.email],
         replyToEmailId: match.id,
+        attachments: [{ emailId: match.id, blobId }],
         body: 'Thanks for the message.',
         subject: 'Re: Hello from JMAP',
       })
       const replyMail = await call('read_email', { accountId: bob.accountId, emailId: reply.emailId })
       expect(replyMail.email.inReplyTo).toHaveLength(1)
+      expect(replyMail.email.attachments[0].size).toBe(fileBytes.length)
     } finally {
       await client.close()
     }

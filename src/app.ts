@@ -1,3 +1,4 @@
+import { version } from '../package.json'
 import { resolve } from 'node:path'
 import express, { type ErrorRequestHandler } from 'express'
 import { createOAuthMetadata, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
@@ -9,11 +10,14 @@ import { authorizationIssuer, checkClientMethod, OAuth } from './oauth.ts'
 import { chatGPTClient } from './chatgpt.ts'
 import { Vault } from './vault.ts'
 import { pages } from './pages.ts'
+import { MailEvents } from './events.ts'
+import { publicRequest } from './outbound.ts'
 import { mcp } from './mcp.ts'
 
-export async function createApp(c: Config, resolveChatGPT = chatGPTClient()) {
+export async function createApp(c: Config, resolveChatGPT = chatGPTClient(), outbound = publicRequest) {
   const db = new Vault(c)
   const accounts = new Accounts(c, db)
+  const events = new MailEvents(db, accounts, outbound)
   const oauth = new OAuth(c, db, resolveChatGPT)
   const app = express()
   app.disable('x-powered-by')
@@ -29,7 +33,7 @@ export async function createApp(c: Config, resolveChatGPT = chatGPTClient()) {
     })
     next()
   })
-  app.get('/healthz', (_req, res) => res.json({ ok: true }))
+  app.get('/healthz', (_req, res) => res.json({ ok: true, version }))
   for (const asset of ['icon.svg', 'mail.css'])
     app.get('/' + asset, (_req, res) => res.sendFile(resolve(import.meta.dir, '../public', asset)))
   app.get('/.well-known/oauth-protected-resource', (_req, res) =>
@@ -85,7 +89,7 @@ export async function createApp(c: Config, resolveChatGPT = chatGPTClient()) {
       resourceMetadataUrl: c.base + '/.well-known/oauth-protected-resource/mcp',
     }),
   )
-  app.post('/mcp', express.json({ limit: '1mb' }), await mcp(c, db, accounts))
+  app.post('/mcp', express.json({ limit: '1mb' }), await mcp(c, db, accounts, outbound, events))
   app.all('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405))
   app.use(express.urlencoded({ extended: false, limit: '16kb' }), pages(c, db, accounts, oauth))
   const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
@@ -100,11 +104,19 @@ export async function createApp(c: Config, resolveChatGPT = chatGPTClient()) {
   app.use(handleError)
   const timer = setInterval(() => db.clean(), 600000)
   timer.unref()
+  const monitor = setInterval(
+    () => void events.tick().catch(() => console.warn('Could not check mail subscriptions.')),
+    30000,
+  )
+  monitor.unref()
   return {
     app,
     db,
     accounts,
+    events,
     close() {
+      clearInterval(monitor)
+      events.close()
       clearInterval(timer)
       db.close()
     },

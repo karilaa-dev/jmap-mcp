@@ -234,7 +234,7 @@ export class OAuth implements OAuthServerProvider {
       throw new InvalidTokenError('Access expired or revoked')
     return {
       token,
-      extra: { target: grant.target },
+      extra: { target: grant.target, family: grant.family },
       clientId: grant.clientId,
       scopes: grant.permissions,
       resource: new URL(grant.resource),
@@ -246,6 +246,7 @@ export class OAuth implements OAuthServerProvider {
     if (grant?.clientId === client.client_id) this.db.remove('family', grant.family)
   }
   revokeAll() {
-    for (const kind of ['family', 'consent', 'code', 'refresh', 'access', 'used']) this.db.remove(kind)
+    for (const kind of ['mailSubscription', 'family', 'consent', 'code', 'refresh', 'access', 'used'])
+      this.db.remove(kind)
   }
 }

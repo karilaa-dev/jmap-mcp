@@ -3,12 +3,14 @@ import { z } from 'zod'
 import { type Config, type Provider, UserError } from './config.ts'
 import { hash, now, random, Vault } from './vault.ts'
 
+export const fileLimit = 25 * 1024 * 1024
 export const CORE = 'urn:ietf:params:jmap:core',
   MAIL = 'urn:ietf:params:jmap:mail',
   SUBMIT = 'urn:ietf:params:jmap:submission'
 const sessionSchema = z.object({
   username: z.string().min(1),
   apiUrl: z.string(),
+  uploadUrl: z.string().optional(),
   downloadUrl: z.string().optional(),
   primaryAccounts: z.record(z.string(), z.string()),
   accounts: z.record(
@@ -175,11 +177,21 @@ async function session(p: Provider, token: string) {
   return s
 }
 
+export class JmapError extends UserError {
+  constructor(
+    method: string,
+    readonly reason: string,
+  ) {
+    super(method + ' failed (' + reason + ').')
+  }
+}
+
 export class Mail {
   constructor(
     readonly provider: Provider,
     readonly account: Account,
     readonly session: Session,
+    readonly base: string,
   ) {}
   get canSubmit() {
     return !!(
@@ -213,7 +225,7 @@ export class Mail {
       const reason = String(value.type ?? 'invalidResponse')
         .replace(/[^a-zA-Z]/g, '')
         .slice(0, 60)
-      throw new UserError(`${name} failed (${reason}).`)
+      throw new JmapError(name, reason)
     }
     return value
   }
@@ -234,6 +246,37 @@ export class Mail {
       })
     ).list
   }
+  messageUrl(emailId: string) {
+    return this.base + '/message/' + this.account.id + '/' + encodeURIComponent(emailId)
+  }
+  get uploadLimit() {
+    const core = this.session.capabilities[CORE] as { maxSizeUpload?: number }
+    const advertised = core?.maxSizeUpload
+    return typeof advertised === 'number' && Number.isSafeInteger(advertised) && advertised >= 0
+      ? Math.min(advertised, fileLimit)
+      : fileLimit
+  }
+  async upload(bytes: Buffer<ArrayBuffer>, type: string) {
+    const template = this.session.uploadUrl
+    if (!template) throw new UserError('The mail server did not provide an uploadUrl.')
+    if (this.readOnly) throw new UserError('This account is read-only.')
+    if (bytes.length > this.uploadLimit) throw new UserError('The file exceeds the server upload limit.')
+    const url = template.replaceAll('{accountId}', encodeURIComponent(this.account.accountId))
+    const response = await request(this.provider, url, {
+      method: 'POST',
+      headers: { Authorization: this.authorization, 'Content-Type': type },
+      body: bytes,
+    })
+    const uploaded = await json(response)
+    if (
+      uploaded.accountId !== this.account.accountId ||
+      uploaded.size !== bytes.length ||
+      typeof uploaded.blobId !== 'string' ||
+      !uploaded.blobId
+    )
+      throw new UserError('The mail server did not confirm the complete file upload.')
+    return uploaded.blobId as string
+  }
   async attachment(blobId: string) {
     const template = this.session.downloadUrl
     if (!template) throw new UserError('The server did not provide a downloadUrl.')
@@ -247,8 +290,11 @@ export class Mail {
       encodeURIComponent(values[key]),
     )
     const r = await request(this.provider, url, { headers: { Authorization: this.authorization } }, true)
-    if (!r.ok) throw new UserError('Could not download the attachment.')
-    return readBytes(r, 512 * 1024)
+    if (r.status !== 200) {
+      await r.body?.cancel()
+      throw new UserError('Could not download the attachment.')
+    }
+    return readBytes(r, fileLimit)
   }
 }
 
@@ -360,6 +406,6 @@ export class Accounts {
     }
     if (!s || s.primaryAccounts[MAIL] !== a.accountId || s.username !== a.username)
       throw new UserError('Sign in to your email account again.')
-    return new Mail(p, a, s)
+    return new Mail(p, a, s, this.c.base)
   }
 }

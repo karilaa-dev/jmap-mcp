@@ -6,11 +6,15 @@ import { config } from '../src/config.ts'
 import { chatGPTClient } from '../src/chatgpt.ts'
 import { allowed, CORE, MAIL, SUBMIT } from '../src/mail.ts'
 import { Vault, hash, random } from '../src/vault.ts'
+import { hook, checkEvent, notificationReceiver, rpc, secret } from './events.mjs'
+import { publicAddress, destination, publicRequest } from '../src/outbound.ts'
+import { MailEvents } from '../src/events.ts'
 import { start } from './flow.mjs'
 
 // This fixture intentionally uses opaque non-email account IDs and overlapping
 // email IDs. No external provider or ChatGPT credentials are needed.
 async function fixture(run, resolveChatGPT) {
+  const receiver = notificationReceiver()
   const codes = new Map(),
     tokens = new Map()
   const state = { alias: 'sales@example.test', refresh: 0, submissions: 0 }
@@ -83,16 +87,50 @@ async function fixture(run, resolveChatGPT) {
         case 'Mailbox/get':
           result = {
             list: [
+              { id: 'in', role: 'inbox' },
               { id: 'd', role: 'drafts' },
               { id: 's', role: 'sent' },
             ],
           }
           break
-        case 'Email/get':
+        case 'Email/changes':
+          if (args.sinceState === 'invalid')
+            return json({ methodResponses: [['error', { type: 'cannotCalculateChanges' }, tag]] })
           result = {
+            oldState: args.sinceState,
+            newState: state.mailState ?? 's0',
+            hasMoreChanges: false,
+            created: args.sinceState !== state.mailState && state.mailState ? ['m'] : [],
+            updated: [],
+            destroyed: [],
+          }
+          break
+        case 'Email/get':
+          if (state.mailState) {
+            result = {
+              state: state.mailState,
+              list: args.ids.includes('m')
+                ? [
+                    {
+                      id: 'm',
+                      threadId: 't',
+                      subject: '<script>alert(1)</script>',
+                      mailboxIds: { in: true },
+                      keywords: {},
+                      from: [main],
+                      receivedAt: '2026-11-01T00:00:00Z',
+                    },
+                  ]
+                : [],
+            }
+            break
+          }
+          result = {
+            state: 's0',
             list: [
               {
                 id: 'm',
+                blobId: state.blobId ?? 'raw-message',
                 from: [main],
                 keywords: { $draft: true },
                 mailboxIds: { d: true },
@@ -119,7 +157,7 @@ async function fixture(run, resolveChatGPT) {
     },
   })
   base = upstream.url.origin
-  const service = await start(base, undefined, resolveChatGPT)
+  const service = await start(base, undefined, resolveChatGPT, receiver.post)
   const signIn = (login = 'alice', issuer = base) =>
     service.login(async (url) => {
       const code = random()
@@ -129,7 +167,7 @@ async function fixture(run, resolveChatGPT) {
       return callback
     }, login)
   try {
-    await run({ ...service, signIn, state })
+    await run({ ...service, signIn, state, receiver })
   } finally {
     service.stop()
     await upstream.stop(true)
@@ -265,6 +303,7 @@ test('submission rejects mismatched recipients, removed aliases and duplicate re
       const input = {
         accountId,
         emailId: 'm',
+        draftVersion: (await call('read_email', { accountId, emailId: 'm' })).email.draftVersion,
         identityId: 'main',
         from: 'alice@example.test',
         subject: 'Hi',
@@ -274,6 +313,9 @@ test('submission rejects mismatched recipients, removed aliases and duplicate re
         client.callTool({ name: 'send_draft', arguments: { ...input, ...changes } })
       expect((await attempt({ bcc: ['extra@example.test'] })).isError).toBeTrue()
       expect((await attempt({ from: 'sales@example.test' })).isError).toBeTrue()
+      s.state.blobId = 'message-with-different-body-or-attachment'
+      expect((await attempt({})).isError).toBeTrue()
+      s.state.blobId = undefined
       s.state.alias = ''
       expect((await attempt({ identityId: 'alias' })).isError).toBeTrue()
       expect(s.state.submissions).toBe(0)
@@ -413,7 +455,7 @@ test('ChatGPT CIMD needs no registration, enforces PKCE and supports MCP, refres
     expect(second.access_token).toBeString()
     const { client, call } = await s.mcp(second.access_token)
     try {
-      expect((await client.listTools()).tools).toHaveLength(10)
+      expect((await client.listTools()).tools).toHaveLength(17)
       expect((await call('get_profile')).email).toBe('alice@example.test')
       expect((await call('list_accounts')).accounts).toHaveLength(1)
     } finally {
@@ -518,3 +560,195 @@ test('confidential DCR clients still require the issued secret and can exchange 
     const token = await s.token({ ...grant, client_secret: client.client_secret })
     expect(token.access_token).toBeString()
   }))
+
+test('file descriptors pass the ChatGPT schema, links require owner login, and read grants cannot edit', () =>
+  fixture(async (s) => {
+    const auth = await s.begin()
+    await s.signIn()
+    const grant = await s.consent(auth, false)
+    const { client, call } = await s.mcp((await s.token(grant)).access_token)
+    try {
+      const { tools } = await client.listTools()
+      for (const name of ['create_draft', 'update_draft', 'forward_email']) {
+        const tool = tools.find((t) => t.name === name)
+        expect(tool._meta['openai/fileParams']).toEqual(['files'])
+        const file = tool.inputSchema.properties.files.items
+        expect(file.required.sort()).toEqual(['download_url', 'file_id'])
+        expect(Object.keys(file.properties).sort()).toEqual([
+          'download_url',
+          'file_id',
+          'file_name',
+          'mime_type',
+        ])
+        expect(tool.annotations.readOnlyHint).toBeFalse()
+      }
+      const accountId = s.accounts.list()[0].id
+      const { email } = await call('read_email', { accountId, emailId: 'm' })
+      const denied = await client.callTool({
+        name: 'update_draft',
+        arguments: { accountId, emailId: 'm', draftVersion: email.draftVersion, body: 'another body' },
+      })
+      expect(denied.isError).toBeTrue()
+      expect(denied._meta['mcp/www_authenticate'][0]).toContain('mail.write')
+      const file = await call('get_attachment', { accountId, emailId: 'm', blobId: 'blob', format: 'link' })
+      for (const url of [email.url, file.downloadUrl]) {
+        const res = await fetch(url, { redirect: 'manual' })
+        expect(res.status).toBe(303)
+        expect(res.headers.get('location')).toBe(
+          '/accounts?returnTo=' + encodeURIComponent(new URL(url).pathname),
+        )
+      }
+      expect((await s.page(file.downloadUrl)).text).toBe('fixture attachment')
+      expect((await s.page(email.url + '/attachment/not-in-message')).status).toBe(400)
+      expect((await s.page('/accounts?returnTo=https://example.test')).location).toBeNull()
+      s.state.mailState = 's1'
+      const view = await s.page(email.url)
+      expect(view.text).toContain('&lt;script&gt;')
+      expect(view.text).not.toContain('<script>')
+    } finally {
+      await client.close()
+    }
+  }))
+
+test('new-mail events verify callbacks, filter accounts, rotate secrets, persist retries, and stop on unsubscribe or revoke', () =>
+  fixture(async (s) => {
+    await s.signIn()
+    await s.signIn('bob')
+    const [a, b] = s.accounts.list()
+    const grant = await s.consent(await s.begin(), false, a.id)
+    const tokens = await s.token(grant)
+    const request = rpc(s.base, tokens.access_token)
+    const init = await request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'test', version: '1' },
+    })
+    expect(init.result.capabilities.events).toEqual({})
+    const { events } = (await request('events/list')).result
+    expect(events[0].name).toBe('email.received')
+    const sub = hook(a.id, 'alice@example.test')
+    const subscribe = (params) => request('events/subscribe', params)
+    const receiver = s.receiver.state
+    for (const bad of [
+      hook(b.id),
+      { ...sub, delivery: { ...sub.delivery, secret: 'whsec_YQ==' } },
+      { ...sub, delivery: { ...sub.delivery, url: 'http://127.0.0.1/' } },
+      { ...sub, arguments: { accountId: a.id, unknown: true } },
+    ])
+      expect((await subscribe(bad)).error).toBeDefined()
+    expect(receiver.checks).toBe(0)
+    receiver.fail = true
+    expect((await subscribe(sub)).error.code).toBe(-32015)
+    expect(s.db.list('mailSubscription')).toHaveLength(0)
+    receiver.fail = false
+    const { result } = await subscribe(sub)
+    expect(result.id).toStartWith('sub_')
+    expect((await subscribe(sub)).result.id).toBe(result.id)
+    expect(receiver.checks).toBe(2)
+    const rotated = { ...sub, delivery: { ...sub.delivery, secret: secret() } }
+    expect((await subscribe(rotated)).result.id).toBe(result.id)
+    expect(receiver.checks).toBe(3)
+    const ignored = hook(a.id, 'somebody-else@example.test')
+    expect((await subscribe(ignored)).result.id).not.toBe(result.id)
+    s.state.mailState = 's1'
+    receiver.status = 503
+    await s.events.tick()
+    expect(receiver.events).toHaveLength(1)
+    const first = receiver.events[0]
+    expect(first.payload.name).toBe('email.received')
+    expect(first.payload.data).toEqual({
+      accountId: a.id,
+      emailId: 'm',
+      threadId: 't',
+      url: s.base + '/message/' + a.id + '/m',
+    })
+    checkEvent(first, result.id, sub.delivery.secret)
+    checkEvent(first, result.id, rotated.delivery.secret)
+    await s.events.tick()
+    expect(receiver.events).toHaveLength(1)
+    const pending = s.db.get('mailSubscription', result.id)
+    expect(pending.queue[0].attempts).toBe(1)
+    pending.queue[0].retryAt = 0
+    s.db.put('mailSubscription', result.id, pending, 3600)
+    receiver.status = 200
+    const restarted = new MailEvents(s.db, s.accounts, s.receiver.post)
+    await restarted.tick()
+    expect(receiver.events).toHaveLength(2)
+    expect(receiver.events[1].payload.eventId).toBe(first.payload.eventId)
+    await restarted.tick()
+    expect(receiver.events).toHaveLength(2)
+    const unsubscribe = { ...sub, delivery: { ...sub.delivery, secret: undefined } }
+    expect((await request('events/unsubscribe', unsubscribe)).result).toEqual({})
+    expect((await request('events/unsubscribe', unsubscribe)).result).toEqual({})
+    s.state.mailState = 's2'
+    await restarted.tick()
+    expect(receiver.events).toHaveLength(2)
+    await subscribe(sub)
+    await s.page('/revoke', { client_id: grant.client_id, token: tokens.refresh_token })
+    s.state.mailState = 's3'
+    await restarted.tick()
+    expect(s.db.list('mailSubscription')).toHaveLength(0)
+    expect(receiver.events).toHaveLength(2)
+  }))
+
+test('change checkpoints stay account-specific and signal expired server history', () =>
+  fixture(async (s) => {
+    await s.signIn()
+    await s.signIn('bob')
+    const [a, b] = s.accounts.list()
+    const { client, call } = await s.mcp(
+      (await s.token(await s.consent(await s.begin(), false))).access_token,
+    )
+    try {
+      const changes = (cursor) => call('changes_since', { accountId: a.id, cursor })
+      const initial = await changes()
+      expect(initial.created).toEqual([])
+      expect(
+        (
+          await client.callTool({
+            name: 'changes_since',
+            arguments: { accountId: b.id, cursor: initial.cursor },
+          })
+        ).isError,
+      ).toBeTrue()
+      s.state.mailState = 's1'
+      const newMail = await changes(initial.cursor)
+      expect(newMail.created).toEqual(['m'])
+      expect((await changes(newMail.cursor)).created).toEqual([])
+      const reset = await changes(a.id + '.invalid')
+      expect(reset.resetRequired).toBeTrue()
+      expect(reset.cursor).toBe(newMail.cursor)
+    } finally {
+      await client.close()
+    }
+  }))
+
+test('outbound files and callbacks block private networks and insecure destinations', async () => {
+  for (const address of [
+    '127.0.0.1',
+    '10.0.1.1',
+    '169.254.169.254',
+    '100.64.0.1',
+    '192.168.0.1',
+    '::1',
+    '::ffff:127.0.0.1',
+    'fe80::1',
+    '2001:db8::1',
+    'fc00::1',
+    '64:ff9b::1',
+    '3fff::1',
+  ])
+    expect(publicAddress(address)).toBeFalse()
+  for (const address of ['8.8.8.8', '2606:4700:4700::1111']) expect(publicAddress(address)).toBeTrue()
+  for (const url of [
+    'file:///not-a-url',
+    'http://example.com',
+    'https://user@example.com',
+    'https://127.1/',
+    'https://[::1]/',
+    'https://example.com:8080',
+    'https://example.com/#hidden',
+  ])
+    expect(() => destination(url)).toThrow()
+  await expect(publicRequest('https://localhost/')).rejects.toThrow()
+})

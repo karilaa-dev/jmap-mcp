@@ -1,8 +1,8 @@
 import { convert } from 'html-to-text'
 import { z } from 'zod'
 import { UserError } from './config.ts'
-import { type Mail, type Mailbox } from './mail.ts'
-import type { Vault } from './vault.ts'
+import { type Mail, type Mailbox, type Identity, fileLimit, JmapError } from './mail.ts'
+import { hash } from './vault.ts'
 
 export const id = z
   .string()
@@ -13,6 +13,10 @@ export const searchSchema = z.object({
   text: z.string().max(1000).optional(),
   from: z.string().max(320).optional(),
   to: z.string().max(320).optional(),
+  cc: z.string().max(320).optional(),
+  bcc: z.string().max(320).optional(),
+  body: z.string().max(1000).optional(),
+  flagged: z.boolean().optional(),
   subject: z.string().max(500).optional(),
   inMailbox: id.optional(),
   unread: z.boolean().optional(),
@@ -22,40 +26,27 @@ export const searchSchema = z.object({
   position: z.number().int().nonnegative().default(0),
   limit: z.number().int().min(1).max(40).default(10),
 })
-const address = z.email().max(254)
-const recipients = z.array(address).max(50)
-const envelope = { to: recipients.min(1), cc: recipients.default([]), bcc: recipients.default([]) }
-export const draftSchema = z.object({
-  identityId: id,
-  ...envelope,
-  subject: z
-    .string()
-    .max(500)
-    .regex(/^[^\r\n\0]*$/),
-  body: z.string().min(1).max(100000),
-  replyToEmailId: id
-    .optional()
-    .describe('Original email to thread a reply to. Specify recipients separately.'),
-})
-export const sendSchema = z.object({
-  emailId: id,
-  identityId: id,
-  from: address,
-  ...envelope,
-  subject: z.string().max(500),
-})
 export const updateSchema = z.object({
   emailId: id,
   seen: z.boolean().optional(),
   flagged: z.boolean().optional(),
+  moveToRole: z
+    .enum(['inbox', 'archive', 'trash', 'junk'])
+    .optional()
+    .describe('Move to a single folder by role. Omit moveToMailboxId when using this.'),
   moveToMailboxId: id
     .optional()
     .describe('Replaces all current folders with this folder. Use list_mailboxes first.'),
 })
 
-type Address = { email: string; name?: string }
-type Part = { partId: string; type: string; name?: string; blobId: string; size: number }
-type Message = {
+export type Address = { email: string; name?: string }
+export type Part = { partId: string; type: string; name?: string; blobId: string; size: number }
+export type Message = {
+  blobId: string
+  size: number
+  receivedAt: string
+  inReplyTo?: string[]
+  replyTo?: Address[]
   id: string
   threadId: string
   subject: string
@@ -86,199 +77,287 @@ const summary = [
   'keywords',
   'mailboxIds',
 ]
-const fields = [...summary, 'bcc', 'replyTo', 'messageId', 'inReplyTo', 'references', 'attachments']
-const role = (boxes: Mailbox[], name: string) => {
+const fields = [
+  ...summary,
+  'blobId',
+  'size',
+  'bcc',
+  'replyTo',
+  'messageId',
+  'inReplyTo',
+  'references',
+  'attachments',
+]
+export const role = (boxes: Mailbox[], name: string) => {
   const box = boxes.find((b) => b.role === name)
   if (!box) throw new UserError('The server did not report a folder with the role ' + name + '.')
   return box.id
 }
 
 async function get(mail: Mail, ids: string[], properties: string[], extra: object = {}) {
-  return mail.call<{ list: Message[]; notFound?: string[] }>('Email/get', { ids, properties, ...extra })
+  return mail.call<{ state: string; list: Message[]; notFound?: string[] }>('Email/get', {
+    ids,
+    properties,
+    ...extra,
+  })
 }
-async function one(mail: Mail, emailId: string, properties = fields, extra: object = {}) {
+export async function one(mail: Mail, emailId: string, properties = fields, extra: object = {}) {
   const email = (await get(mail, [emailId], properties, extra)).list[0]
   if (!email || email.id !== emailId) throw new UserError('Message not found in the selected account.')
   return email
 }
-export async function search(mail: Mail, params: z.infer<typeof searchSchema>) {
-  const { unread, position, limit, ...rest } = params
+export async function search(mail: Mail, params: z.infer<typeof searchSchema>, drafts = false) {
+  const { unread, flagged, position, limit, ...rest } = params
   const filter: Record<string, unknown> = { ...rest }
   if (unread !== undefined) filter[unread ? 'notKeyword' : 'hasKeyword'] = '$seen'
+  if (drafts) {
+    filter.inMailbox = role(await mail.mailboxes(), 'drafts')
+    filter.hasKeyword = '$draft'
+  }
   const query = await mail.call<{ ids: string[]; position: number; total?: number }>('Email/query', {
-    filter,
+    filter:
+      flagged === undefined
+        ? filter
+        : { operator: 'AND', conditions: [filter, { [flagged ? 'hasKeyword' : 'notKeyword']: '$flagged' }] },
     sort: [{ property: 'receivedAt', isAscending: false }],
     position,
     limit,
     calculateTotal: true,
   })
-  const found = query.ids.length ? await get(mail, query.ids, summary) : { list: [] }
+  const found = query.ids.length ? await get(mail, query.ids, summary) : { list: [], notFound: [] }
   const byId = new Map(found.list.map((m) => [m.id, m]))
   const next = query.position + query.ids.length
   return {
     total: query.total,
     nextPosition: (query.total !== undefined ? next < query.total : query.ids.length === limit) ? next : null,
-    messages: query.ids.map((id) => byId.get(id)).filter(Boolean),
+    messages: query.ids.flatMap((id) => (byId.has(id) ? [linked(mail, byId.get(id)!)] : [])),
     notFound: found.notFound,
   }
 }
-export async function read(mail: Mail, emailId: string, maxBytes: number) {
-  const { textBody, htmlBody, bodyValues, ...email } = await one(
-    mail,
-    emailId,
-    [...fields, 'textBody', 'htmlBody', 'bodyValues'],
-    {
-      fetchTextBodyValues: true,
-      fetchHTMLBodyValues: true,
-      maxBodyValueBytes: maxBytes,
-    },
+function linked(mail: Mail, email: Message) {
+  return { ...email, url: mail.messageUrl(email.id) }
+}
+
+// The RFC 8621 blob identifies the entire immutable RFC 5322 message,
+// including every header, MIME body part and attachment.
+export function version(mail: Mail, email: Message) {
+  if (!email.blobId) throw new UserError('The server did not provide a draft blob ID.')
+  return hash(JSON.stringify([mail.account.id, email.id, email.blobId]))
+}
+export async function bodies(mail: Mail, ids: string[], maxBytes: number) {
+  const result = await get(mail, ids, [...fields, 'textBody', 'htmlBody', 'bodyValues'], {
+    fetchTextBodyValues: true,
+    fetchHTMLBodyValues: true,
+    maxBodyValueBytes: maxBytes,
+  })
+  const identities = await mail.identities().catch(() => [])
+  const byId = new Map(result.list.map((m) => [m.id, m]))
+  return {
+    state: result.state,
+    messages: ids.flatMap((id) => {
+      const email = byId.get(id)
+      return email ? [present(mail, email, identities, maxBytes)] : []
+    }),
+    notFound: ids.filter((id) => !byId.has(id)),
+  }
+}
+
+function present(mail: Mail, message: Message, identities: Identity[], maxBytes: number) {
+  const { textBody, htmlBody, bodyValues, ...email } = message
+  const parts = (textBody?.length ? textBody : (htmlBody ?? [])).filter(
+    (p) => !p.type || p.type.startsWith('text/'),
   )
-  const parts = textBody?.length ? textBody : (htmlBody ?? [])
   const values = parts.map((p) => bodyValues?.[p.partId])
-  const text = values.map((v) => v?.value ?? '').join('\n')
-  const plain = textBody?.length
-    ? text
-    : convert(text, { wordwrap: false, selectors: [{ selector: 'img', format: 'skip' }] })
-  // Only suggest addresses that are currently authorized by Identity/get.
-  // Missing submission rights must not break read-only mailbox access.
+  const plain = values
+    .map((v, i) => {
+      const text = v?.value ?? ''
+      return parts[i].type === 'text/html' || (!parts[i].type && !textBody?.length)
+        ? convert(text, { wordwrap: false, selectors: [{ selector: 'img', format: 'skip' }] })
+        : text
+    })
+    .join('\n')
   const recipients = new Set(
     [...(email.to ?? []), ...(email.cc ?? []), ...(email.bcc ?? [])].map((a) => a.email.toLowerCase()),
   )
-  const identities = await mail.identities().catch(() => [])
   const matchingIdentities = identities.filter((i) => recipients.has(i.email.toLowerCase()))
+  const draft = email.keywords?.$draft && email.blobId
+  const bytes = Buffer.from(plain)
+  let end = Math.min(bytes.length, maxBytes)
+  while (end && (bytes[end] & 0xc0) === 0x80) end--
   return {
-    ...email,
+    ...linked(mail, email),
+    ...(draft
+      ? {
+          draftVersion: version(mail, email),
+          senderIdentities: identities.filter((i) => email.from?.some((a) => a.email === i.email)),
+          richText: [...(htmlBody ?? []), ...(textBody ?? [])].some((p) => p.type === 'text/html'),
+        }
+      : {}),
     matchingIdentities,
-    body: plain.slice(0, maxBytes),
-    truncated: plain.length > maxBytes || values.some((v) => !v || v.isTruncated),
+    body: bytes.subarray(0, end).toString(),
+    truncated: bytes.length > maxBytes || values.some((v) => !v || v.isTruncated),
   }
 }
+export async function read(mail: Mail, emailId: string, maxBytes: number) {
+  const email = (await bodies(mail, [emailId], maxBytes)).messages[0]
+  if (!email) throw new UserError('Message not found in the selected account.')
+  return email
+}
+
 export async function thread(mail: Mail, threadId: string, position: number) {
   const { list } = await mail.call<{ list: { emailIds: string[] }[] }>('Thread/get', { ids: [threadId] })
   if (!list.length) throw new UserError('Thread not found.')
   const ids = list[0].emailIds
   const result = await get(mail, ids.slice(position, position + 30), summary)
   return {
-    messages: result.list,
+    messages: result.list.map((m) => linked(mail, m)),
     total: ids.length,
     nextPosition: position + 30 < ids.length ? position + 30 : null,
   }
 }
-export async function download(mail: Mail, emailId: string, blobId: string) {
+export async function attachment(mail: Mail, emailId: string, blobId: string) {
   const email = await one(mail, emailId, ['id', 'attachments'])
   const part = email.attachments?.find((a) => a.blobId === blobId)
   if (!part) throw new UserError('Attachment not found in this message.')
-  if (part.size > 512 * 1024) throw new UserError('The attachment exceeds the 512 KiB limit.')
+  if (!Number.isSafeInteger(part.size) || part.size < 0) throw new UserError('Invalid attachment size.')
+  if (part.size > fileLimit) throw new UserError('The attachment exceeds the 25 MiB limit.')
+  return part
+}
+export async function download(mail: Mail, emailId: string, blobId: string) {
+  const part = await attachment(mail, emailId, blobId)
   return { part, bytes: await mail.attachment(blobId) }
 }
 
-type SetResult = {
+export type SetResult = {
+  newState: string
+  destroyed?: string[]
   created?: { item?: { id: string } }
   notCreated?: { item?: { type: string } }
   updated?: Record<string, unknown>
   notUpdated?: Record<string, { type: string }>
 }
-function created(result: SetResult) {
-  if (!result.created?.item?.id)
-    throw new UserError(
-      'The mail server rejected the request (' + (result.notCreated?.item?.type ?? 'unknown') + ').',
-    )
-  return result.created.item.id
-}
-async function sender(mail: Mail, identityId: string) {
-  if (mail.readOnly) throw new UserError('This account is read-only.')
-  const identity = (await mail.identities()).find((i) => i.id === identityId)
-  if (!identity || !address.safeParse(identity.email).success)
-    throw new UserError('Refresh the sender list and select a valid identityId.')
-  return identity.email
-}
-export async function draft(mail: Mail, input: z.infer<typeof draftSchema>) {
-  const from = await sender(mail, input.identityId)
-  const drafts = role(await mail.mailboxes(), 'drafts')
-  const toAddresses = (values: string[]) => values.map((email) => ({ email }))
-  const item: Record<string, unknown> = {
-    mailboxIds: { [drafts]: true },
-    keywords: { $draft: true, $seen: true },
-    from: [{ email: from }],
-    to: toAddresses(input.to),
-    cc: toAddresses(input.cc),
-    bcc: toAddresses(input.bcc),
-    subject: input.subject,
-    bodyValues: { body: { value: input.body } },
-    textBody: [{ partId: 'body', type: 'text/plain' }],
-  }
-  if (input.replyToEmailId) {
-    const parent = await one(mail, input.replyToEmailId, ['id', 'messageId', 'references'])
-    if (!parent.messageId?.length) throw new UserError('The original message has no Message-ID.')
-    item.inReplyTo = parent.messageId
-    item.references = [...(parent.references ?? []), ...parent.messageId].slice(-60)
-  }
-  const result = await mail.call<SetResult>('Email/set', { create: { item } })
-  return {
-    emailId: created(result),
-    identityId: input.identityId,
-    from,
-    to: input.to,
-    cc: input.cc,
-    bcc: input.bcc,
-    subject: input.subject,
-    status: 'draft',
-  }
-}
-function matches(actual: Address[] | undefined, expected: string[]) {
-  return JSON.stringify((actual ?? []).map((a) => a.email).sort()) === JSON.stringify([...expected].sort())
-}
-export async function send(mail: Mail, input: z.infer<typeof sendSchema>, db: Vault) {
-  const from = await sender(mail, input.identityId)
-  const boxes = await mail.mailboxes()
-  const drafts = role(boxes, 'drafts'),
-    sent = role(boxes, 'sent')
-  const email = await one(mail, input.emailId)
-  if (
-    !email.keywords.$draft ||
-    !email.mailboxIds[drafts] ||
-    from !== input.from ||
-    !matches(email.from, [from]) ||
-    !matches(email.to, input.to) ||
-    !matches(email.cc, input.cc) ||
-    !matches(email.bcc, input.bcc) ||
-    email.subject !== input.subject
-  )
-    throw new UserError('The draft, sender, or recipients do not match. Review the draft before sending.')
-  const key = JSON.stringify([mail.account.id, input.emailId])
-  if (db.get('submission', key))
-    throw new UserError('A previous attempt to send this draft was recorded. Check your Sent folder.')
-  // A timeout may happen after the server accepted the mail. Never retry blindly.
-  db.put('submission', key, true, 7 * 86400)
-  let result: SetResult
-  try {
-    result = await mail.call<SetResult>('EmailSubmission/set', {
-      create: { item: { identityId: input.identityId, emailId: input.emailId } },
-      onSuccessUpdateEmail: {
-        '#item': { 'keywords/$draft': null, ['mailboxIds/' + drafts]: null, ['mailboxIds/' + sent]: true },
-      },
-    })
-  } catch {
-    throw new UserError('Delivery status is unknown. Check your Sent folder and do not retry.')
-  }
-  if (result.notCreated?.item) db.remove('submission', key)
-  return { submissionId: created(result), emailId: email.id, from, status: 'submitted' }
-}
-export async function update(mail: Mail, input: z.infer<typeof updateSchema>) {
+export const batchUpdateSchema = updateSchema
+  .omit({ emailId: true })
+  .extend({ emailIds: z.array(id).min(1).max(40) })
+export async function updateMany(mail: Mail, input: z.infer<typeof batchUpdateSchema>) {
   if (mail.readOnly) throw new UserError('This account is read-only.')
   const patch: Record<string, unknown> = {}
   if (input.seen !== undefined) patch['keywords/$seen'] = input.seen || null
   if (input.flagged !== undefined) patch['keywords/$flagged'] = input.flagged || null
-  if (input.moveToMailboxId) {
-    if (!(await mail.mailboxes()).some((b) => b.id === input.moveToMailboxId))
-      throw new UserError('Folder not found.')
-    patch.mailboxIds = { [input.moveToMailboxId]: true }
+  if (input.moveToMailboxId && input.moveToRole)
+    throw new UserError('Choose just one destination using a folder ID or a role.')
+  if (input.moveToMailboxId || input.moveToRole) {
+    const boxes = await mail.mailboxes()
+    const folder = input.moveToRole ? role(boxes, input.moveToRole) : input.moveToMailboxId!
+    if (!boxes.some((b) => b.id === folder)) throw new UserError('Folder not found.')
+    patch.mailboxIds = { [folder]: true }
   }
   if (!Object.keys(patch).length) throw new UserError('Select at least one change.')
-  const result = await mail.call<SetResult>('Email/set', { update: { [input.emailId]: patch } })
-  if (!Object.hasOwn(result.updated ?? {}, input.emailId))
-    throw new UserError(
-      'Could not update the message (' + (result.notUpdated?.[input.emailId]?.type ?? 'unknown') + ').',
-    )
+  const ids = [...new Set(input.emailIds)]
+  const result = await mail.call<SetResult>('Email/set', {
+    update: Object.fromEntries(ids.map((id) => [id, patch])),
+  })
+  const updated = ids.filter((id) => Object.hasOwn(result.updated ?? {}, id))
+  return {
+    updated,
+    failed: ids
+      .filter((id) => !updated.includes(id))
+      .map((emailId) => ({ emailId, reason: result.notUpdated?.[emailId]?.type ?? 'unknown' })),
+  }
+}
+export async function update(mail: Mail, input: z.infer<typeof updateSchema>) {
+  const { failed } = await updateMany(mail, { ...input, emailIds: [input.emailId] })
+  if (failed.length) throw new UserError('Could not update the message (' + failed[0].reason + ').')
   return { emailId: input.emailId, updated: true }
+}
+
+export async function threads(
+  mail: Mail,
+  threadIds: string[],
+  position: number,
+  limit: number,
+  maxBytes: number,
+) {
+  const { list } = await mail.call<{ list: { id: string; emailIds: string[] }[] }>('Thread/get', {
+    ids: threadIds,
+  })
+  const byId = new Map(list.map((t) => [t.id, t.emailIds]))
+  const ids = list.flatMap((t) => t.emailIds.slice(position, position + limit))
+  const data = ids.length ? await bodies(mail, ids, maxBytes) : { messages: [], notFound: [] }
+  const emails = new Map(data.messages.map((m) => [m.id, m]))
+  return {
+    threads: threadIds.map((threadId) => {
+      const all = byId.get(threadId)
+      if (!all) return { threadId, notFound: true }
+      const page = all.slice(position, position + limit)
+      return {
+        threadId,
+        total: all.length,
+        nextPosition: position + limit < all.length ? position + limit : null,
+        messages: page.flatMap((id) => (emails.has(id) ? [emails.get(id)!] : [])),
+        missingEmailIds: page.filter((id) => !emails.has(id)),
+      }
+    }),
+  }
+}
+
+type Changes = {
+  created: string[]
+  updated: string[]
+  destroyed: string[]
+  newState: string
+  hasMoreChanges: boolean
+}
+export async function baseline(mail: Mail) {
+  const { state } = await get(mail, [], ['id'])
+  if (typeof state !== 'string' || !state) throw new UserError('The server did not return an email state.')
+  return state
+}
+export async function changes(mail: Mail, sinceState: string, maxChanges: number, monitor = false) {
+  const delta = await mail.call<Changes>('Email/changes', { sinceState, maxChanges })
+  // Subscriptions need only routing information about newly created messages.
+  const ids = monitor ? delta.created : [...delta.created, ...delta.updated]
+  const properties = monitor ? ['id', 'threadId', 'mailboxIds', 'keywords', 'receivedAt', 'from'] : summary
+  const found = ids.length ? await get(mail, ids, properties) : { list: [], notFound: [] }
+  return {
+    ...delta,
+    messages: found.list.map((m) => linked(mail, m)),
+    notFound: found.notFound ?? [],
+  }
+}
+export async function changesSince(mail: Mail, cursor: string | undefined, limit: number) {
+  // Keep client checkpoints stateless and scoped to this particular linked account.
+  const prefix = mail.account.id + '.'
+  if (cursor && !cursor.startsWith(prefix)) throw new UserError('Use the cursor from this account.')
+  if (cursor) {
+    try {
+      const { created, updated, destroyed, messages, notFound, newState, hasMoreChanges } = await changes(
+        mail,
+        cursor.slice(prefix.length),
+        limit,
+      )
+      return {
+        created,
+        updated,
+        destroyed,
+        messages,
+        notFound,
+        cursor: prefix + newState,
+        hasMoreChanges,
+        resetRequired: false,
+      }
+    } catch (error) {
+      if (!(error instanceof JmapError && error.reason === 'cannotCalculateChanges')) throw error
+    }
+  }
+  return {
+    created: [],
+    updated: [],
+    destroyed: [],
+    messages: [],
+    notFound: [],
+    cursor: prefix + (await baseline(mail)),
+    hasMoreChanges: false,
+    resetRequired: !!cursor,
+  }
 }

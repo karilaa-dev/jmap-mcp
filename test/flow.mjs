@@ -6,7 +6,7 @@ import { config } from '../src/config.ts'
 import { createApp } from '../src/app.ts'
 import { hash, random } from '../src/vault.ts'
 
-export async function start(origin, port, resolveChatGPT) {
+export async function start(origin, port, resolveChatGPT, outbound) {
   port ??= await unusedPort()
   const base = 'http://127.0.0.1:' + port
   const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect'
@@ -18,7 +18,7 @@ export async function start(origin, port, resolveChatGPT) {
     ENCRYPTION_KEY: randomBytes(32).toString('hex'),
     DATABASE_PATH: ':memory:',
   })
-  const service = await createApp(c, resolveChatGPT)
+  const service = await createApp(c, resolveChatGPT, outbound)
   const server = service.app.listen(port, '127.0.0.1')
   const jar = new Map()
   const page = async (path, fields) => {
