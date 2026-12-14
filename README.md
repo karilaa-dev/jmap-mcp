@@ -61,11 +61,36 @@ Open `https://mcp.example.com/accounts` and sign in with Stalwart. The first sig
 ### 3. Connect ChatGPT
 
 1. Open [ChatGPT Plugins](https://chatgpt.com/plugins) and select **+ → Add custom MCP server**. Availability depends on your workspace settings.
-2. Enter **JMAP Mail** as the name and `https://mcp.example.com/mcp` as the server URL. Select **OAuth** with dynamic client registration (DCR). ChatGPT registers its own client with JMAP Mail. Enter your Stalwart credentials only on the Stalwart sign-in page.
+2. Enter **JMAP Mail** as the name and `https://mcp.example.com/mcp` as the server URL. Select **OAuth** and choose **Client ID Metadata Document (CIMD)** if prompted. Leave the client ID and secret fields empty. Review the permissions and select **Create as a plugin**.
 3. Sign in as the owner and select one email account. The default permission is read-only. To both draft and send messages, enable both additional permissions. Select **Allow access**.
 4. To add another profile, open the JMAP Mail settings in ChatGPT and choose **Add account**. In JMAP Mail, select **Add account**, sign in with the next login, select that account, and approve its permissions. If the account is already linked, simply select it. The dashboard session expires after one hour, after which the owner must sign in again.
 
 Each individual connection can access only its selected account. The `get_profile` tool returns a stable profile ID and advertises `openai/profile` metadata. See OpenAI's guides to [connecting a custom MCP server](https://developers.openai.com/plugins/deploy/connect-chatgpt/) and [supporting multiple accounts](https://developers.openai.com/plugins/build/auth/#support-multiple-accounts).
+
+### Upgrading from 0.1.x
+
+Keep your existing database, encryption key, public URL, and Stalwart client. The two OAuth connections serve different purposes.
+
+- **ChatGPT → JMAP Mail.** Version 0.2.0 supports [ChatGPT's preferred CIMD flow](https://developers.openai.com/plugins/build/auth/#client-registration). The server fetches [ChatGPT's public client document](https://chatgpt.com/oauth/client.json) over HTTPS and checks the exact client ID and callback. ChatGPT uses PKCE with S256 and the public client method `none`. This flow has no `POST /register` step. Existing dynamic client registrations (DCR) continue to work.
+- **JMAP Mail → Stalwart.** Keep the Stalwart callback at `https://mcp.example.com/oauth/callback`. Enter mail credentials only on the Stalwart sign-in page. The ChatGPT redirect URL belongs to the first connection.
+
+If a previous creation attempt failed, start a fresh **Add custom MCP server** flow so ChatGPT reads the new metadata. For an existing plugin, use **Refresh** to update discovery.
+
+### Troubleshooting “Some app settings were rejected”
+
+Check the server's public HTTPS responses and compare the time of the failed attempt with proxy events and application logs. A successful dashboard login tests the Stalwart connection only. A request from your computer can succeed while ChatGPT's requests receive an interactive challenge.
+
+| Request                                               | Expected result                                                                                                                                 |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /.well-known/oauth-protected-resource/mcp`       | HTTP 200 JSON with the full MCP resource URL, issuer, and mail scopes                                                                           |
+| `GET /.well-known/oauth-authorization-server`         | HTTP 200 JSON with `client_id_metadata_document_supported` and `authorization_response_iss_parameter_supported` both set to `true`, plus `S256` |
+| `POST /mcp` without credentials                       | HTTP 401 with a `WWW-Authenticate` header pointing to the protected resource metadata                                                           |
+| `POST /register` with valid client metadata, DCR only | HTTP 201 JSON with a client ID                                                                                                                  |
+| `POST /token` with an approved code and verifier      | HTTP 200 JSON with tokens                                                                                                                       |
+
+A [Cloudflare challenge](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/) returns HTML with `cf-mitigated: challenge`. An automated OAuth client cannot complete it. For requests that reach the app with a Cloudflare Ray ID, the server logs the ID, method, route, and status on `/register`, `/authorize`, `/token`, and `/mcp`. It omits query parameters, bodies, and credentials. A challenge issued at the edge can leave no matching entry at the origin.
+
+If the challenge affects only `/register`, use CIMD. Both flows still require discovery, `/token`, and `/mcp` to work without interactive challenges. [Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/bot-fight-mode/#rules) applies across the zone and ignores WAF Skip rules. If other requests are challenged, review the zone policy with the operator. [Super Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/super-bot-fight-mode/) supports exceptions scoped to the MCP host and affected routes. Keep rate limits, OAuth, and other WAF checks enabled. A user agent or cloud provider alone cannot establish client identity.
 
 ### Use one profile for all accounts
 
@@ -155,3 +180,5 @@ bun run test:stalwart
 ```
 
 The Stalwart integration test requires Docker. It starts a temporary Stalwart 1.3.0 instance on a random local port, creates two accounts under `example.test`, and signs in through the OAuth login form API. The MCP client checks profile isolation, token refresh, delivery between aliases, message reading, and reply drafts. The test removes the container when it finishes. No personal credentials are required.
+
+Run `TEST_CHATGPT_CIMD=1 bun run test:stalwart` to use the live ChatGPT client document for the first connection and DCR for the second. Only the public metadata fetch goes to ChatGPT. The OAuth client and both mailboxes run locally.

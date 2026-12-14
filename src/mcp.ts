@@ -1,3 +1,4 @@
+import { version } from '../package.json'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { registerAppResource, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server'
@@ -53,7 +54,7 @@ export async function mcp(c: Config, db: Vault, manager: Accounts): Promise<Requ
       {
         name: 'jmap-mail',
         title: 'JMAP Mail',
-        version: '0.1.0',
+        version,
         icons: [{ src: c.base + '/icon.svg', mimeType: 'image/svg+xml' }],
       },
       {

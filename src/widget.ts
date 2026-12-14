@@ -1,6 +1,7 @@
+import { version } from '../package.json'
 import { App } from '@modelcontextprotocol/ext-apps'
 declare const MANAGE_URL: string
-const app = new App({ name: 'JMAP Mail', version: '0.1.0' })
+const app = new App({ name: 'JMAP Mail', version })
 const list = document.querySelector('ul')!
 const status = document.querySelector('p')!
 const reload = document.querySelector('button')!

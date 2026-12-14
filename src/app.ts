@@ -1,18 +1,20 @@
 import { resolve } from 'node:path'
 import express, { type ErrorRequestHandler } from 'express'
-import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
+import { createOAuthMetadata, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
+import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js'
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js'
 import { type Config, scopes } from './config.ts'
 import { Accounts } from './mail.ts'
-import { OAuth } from './oauth.ts'
+import { authorizationIssuer, checkClientMethod, OAuth } from './oauth.ts'
+import { chatGPTClient } from './chatgpt.ts'
 import { Vault } from './vault.ts'
 import { pages } from './pages.ts'
 import { mcp } from './mcp.ts'
 
-export async function createApp(c: Config) {
+export async function createApp(c: Config, resolveChatGPT = chatGPTClient()) {
   const db = new Vault(c)
   const accounts = new Accounts(c, db)
-  const oauth = new OAuth(c, db)
+  const oauth = new OAuth(c, db, resolveChatGPT)
   const app = express()
   app.disable('x-powered-by')
   // Only a directly attached local reverse proxy may supply the client address.
@@ -38,16 +40,35 @@ export async function createApp(c: Config) {
       resource_name: 'JMAP Mail',
     }),
   )
-  app.use(
-    mcpAuthRouter({
-      provider: oauth,
-      issuerUrl: new URL(c.base),
-      resourceServerUrl: new URL(c.resource),
-      resourceName: 'JMAP Mail',
-      scopesSupported: scopes,
-      clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
-    }),
-  )
+  const authOptions = {
+    provider: oauth,
+    issuerUrl: new URL(c.base),
+    resourceServerUrl: new URL(c.resource),
+    resourceName: 'JMAP Mail',
+    scopesSupported: scopes,
+    clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
+  }
+  const metadata = {
+    ...createOAuthMetadata(authOptions),
+    client_id_metadata_document_supported: true,
+    authorization_response_iss_parameter_supported: true,
+    revocation_endpoint_auth_methods_supported: ['client_secret_post', 'none'],
+  }
+  app.use('/.well-known/oauth-authorization-server', metadataHandler(metadata))
+  // Correlate edge events with the origin without recording URLs, credentials or mail.
+  app.all(['/authorize', '/register', '/token', '/mcp'], (req, res, next) => {
+    const ray = req.get('cf-ray')
+    if (ray && /^[a-f0-9]{16}(?:-[a-z]{3})?$/i.test(ray)) {
+      const path = req.path
+      res.once('finish', () =>
+        console.info(JSON.stringify({ ray, method: req.method, path, status: res.statusCode })),
+      )
+    }
+    next()
+  })
+  app.use('/authorize', authorizationIssuer(metadata.issuer))
+  app.post(['/token', '/revoke'], express.urlencoded({ extended: false }), checkClientMethod)
+  app.use(mcpAuthRouter(authOptions))
   app.use(
     '/mcp',
     (req, res, next) => {

@@ -1,3 +1,4 @@
+import { readBytes } from './http.ts'
 import { z } from 'zod'
 import { type Config, type Provider, UserError } from './config.ts'
 import { hash, now, random, Vault } from './vault.ts'
@@ -67,17 +68,6 @@ async function request(p: Provider, address: string, init: RequestInit = {}, fol
     url = allowed(p, new URL(location, url).href)
   }
   throw new UserError('Too many redirects during JMAP discovery.')
-}
-async function readBytes(r: Response, limit = 8 * 1024 * 1024) {
-  const chunks: Uint8Array[] = []
-  let size = 0
-  if (r.body)
-    for await (const bytes of r.body) {
-      size += bytes.length
-      if (size > limit) throw new UserError('The response exceeds the size limit.')
-      chunks.push(bytes)
-    }
-  return Buffer.concat(chunks)
 }
 async function json(r: Response) {
   if (!r.ok) {

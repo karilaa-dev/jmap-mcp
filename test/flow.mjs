@@ -6,7 +6,7 @@ import { config } from '../src/config.ts'
 import { createApp } from '../src/app.ts'
 import { hash, random } from '../src/vault.ts'
 
-export async function start(origin, port) {
+export async function start(origin, port, resolveChatGPT) {
   port ??= await unusedPort()
   const base = 'http://127.0.0.1:' + port
   const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect'
@@ -18,7 +18,7 @@ export async function start(origin, port) {
     ENCRYPTION_KEY: randomBytes(32).toString('hex'),
     DATABASE_PATH: ':memory:',
   })
-  const service = await createApp(c)
+  const service = await createApp(c, resolveChatGPT)
   const server = service.app.listen(port, '127.0.0.1')
   const jar = new Map()
   const page = async (path, fields) => {
@@ -43,25 +43,25 @@ export async function start(origin, port) {
       csrf: text.match(/name="csrf" value="([^"]+)"/)?.[1],
     }
   }
-  const register = async (uri = redirect) =>
+  const register = async (uri = redirect, method = 'none') =>
     fetch(base + '/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         redirect_uris: [uri],
         client_name: 'test',
-        token_endpoint_auth_method: 'none',
+        token_endpoint_auth_method: method,
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
       }),
     })
-  const begin = async (scope = 'mail.read mail.write mail.send') => {
-    const client = await (await register()).json()
-    assert.ok(client.client_id, JSON.stringify(client))
+  const begin = async (scope = 'mail.read mail.write mail.send', clientId) => {
+    clientId ??= (await (await register()).json()).client_id
+    assert.ok(clientId)
     const verifier = random()
     const state = random()
     const params = {
-      client_id: client.client_id,
+      client_id: clientId,
       redirect_uri: redirect,
       resource: base + '/mcp',
       response_type: 'code',

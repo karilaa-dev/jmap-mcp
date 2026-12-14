@@ -25,13 +25,20 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       expect(data.type).toBe('authenticated')
       return new URL(data.location)
     }
-    const auth = await service.begin()
+    // Optionally validate OpenAI's published client document against a real
+    // Stalwart flow. All credentials, accounts and email stay in the local lab.
+    const useChatGPT = process.env.TEST_CHATGPT_CIMD === '1'
+    const auth = await service.begin(
+      undefined,
+      useChatGPT ? 'https://chatgpt.com/oauth/client.json' : undefined,
+    )
     const aliceLogin = await service.login(loginServer, 'alice')
     expect(aliceLogin.text).not.toContain('Unable to continue')
     expect(aliceLogin.status).toBe(303)
     const grant = await service.consent(auth)
     const tokens = await service.token(grant)
     expect(tokens.access_token).toBeString()
+    if (useChatGPT) expect(service.db.list('client')).toHaveLength(0)
     const { client, call } = await service.mcp(tokens.access_token)
     try {
       expect((await call('list_accounts')).accounts.length).toBe(1)

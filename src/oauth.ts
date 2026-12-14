@@ -1,4 +1,4 @@
-import type { Response } from 'express'
+import type { RequestHandler, Response } from 'express'
 import type {
   OAuthServerProvider,
   AuthorizationParams,
@@ -17,6 +17,7 @@ import {
   InvalidTokenError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js'
 import { type Config, scopes } from './config.ts'
+import { chatGPTCallback, chatGPTClient, chatGPTClientId } from './chatgpt.ts'
 import { now, random, Vault } from './vault.ts'
 
 export type Consent = {
@@ -44,10 +45,42 @@ export function cookie(c: Config, res: Response, key: string, value: string, sec
   })
 }
 export function chatGPT(uri: string) {
-  return (
-    uri === 'https://chatgpt.com/connector_platform_oauth_redirect' ||
-    /^https:\/\/chatgpt\.com\/connector\/oauth\/[a-zA-Z0-9_-]+$/.test(uri)
-  )
+  return uri === chatGPTCallback || /^https:\/\/chatgpt\.com\/connector\/oauth\/[a-zA-Z0-9_-]+$/.test(uri)
+}
+
+// The SDK builds error redirects before our consent handler runs. Attach the
+// same RFC 9207 issuer as complete() without changing internal redirects.
+export function authorizationIssuer(issuer: string): RequestHandler {
+  return (req, res, next) => {
+    const location = res.location.bind(res)
+    res.location = (address) => {
+      if (!URL.canParse(address)) return location(address)
+      const callback = new URL(address)
+      if (!callback.searchParams.has('error')) return location(address)
+      callback.searchParams.set('iss', issuer)
+      const state = (req.method === 'POST' ? req.body : req.query)?.state
+      if (typeof state === 'string') callback.searchParams.set('state', state)
+      return location(callback.href)
+    }
+    next()
+  }
+}
+
+// The SDK accepts extra credentials on public clients. Only "none" is
+// negotiated for the ChatGPT document, even when it lists other methods.
+export const checkClientMethod: RequestHandler = (req, res, next) => {
+  const body = req.body
+  if (
+    body?.client_id === chatGPTClientId &&
+    (req.headers.authorization !== undefined ||
+      body.client_secret !== undefined ||
+      body.client_assertion !== undefined ||
+      body.client_assertion_type !== undefined)
+  ) {
+    res.status(400).json({ error: 'invalid_client' })
+    return
+  }
+  next()
 }
 
 const refreshLife = 90 * 86400
@@ -56,10 +89,12 @@ export class OAuth implements OAuthServerProvider {
   constructor(
     private c: Config,
     private db: Vault,
+    resolveChatGPT = chatGPTClient(),
   ) {
     const allowed = (uri: string) => chatGPT(uri) || c.redirectUris.includes(uri)
     this.clientsStore = {
       getClient: (id) => {
+        if (id === chatGPTClientId) return resolveChatGPT()
         const client = db.get<Client>('client', id)
         if (client?.redirect_uris.every(allowed)) return client
       },
@@ -192,7 +227,9 @@ export class OAuth implements OAuthServerProvider {
       !this.exists(grant.target) ||
       grant.resource !== this.c.resource ||
       !this.db.get('family', grant.family) ||
-      !(await this.clientsStore.getClient(grant.clientId))
+      // CIMD is verified at authorization and token exchange. A valid bearer
+      // grant must not depend on a network fetch for each MCP request.
+      (grant.clientId !== chatGPTClientId && !(await this.clientsStore.getClient(grant.clientId)))
     )
       throw new InvalidTokenError('Access expired or revoked')
     return {

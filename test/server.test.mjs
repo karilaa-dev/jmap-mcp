@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { config } from '../src/config.ts'
+import { chatGPTClient } from '../src/chatgpt.ts'
 import { allowed, CORE, MAIL, SUBMIT } from '../src/mail.ts'
 import { Vault, hash, random } from '../src/vault.ts'
 import { start } from './flow.mjs'
 
 // This fixture intentionally uses opaque non-email account IDs and overlapping
 // email IDs. No external provider or ChatGPT credentials are needed.
-async function fixture(run) {
+async function fixture(run, resolveChatGPT) {
   const codes = new Map(),
     tokens = new Map()
   const state = { alias: 'sales@example.test', refresh: 0, submissions: 0 }
@@ -118,7 +119,7 @@ async function fixture(run) {
     },
   })
   base = upstream.url.origin
-  const service = await start(base)
+  const service = await start(base, undefined, resolveChatGPT)
   const signIn = (login = 'alice', issuer = base) =>
     service.login(async (url) => {
       const code = random()
@@ -360,4 +361,160 @@ test('individual ChatGPT profiles are stable, disjoint, and lose access on unlin
       await a.client.close()
       await b.client.close()
     }
+  }))
+
+const clientId = 'https://chatgpt.com/oauth/client.json'
+const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect'
+const document = {
+  client_id: clientId,
+  client_name: 'ChatGPT',
+  redirect_uris: [redirect],
+  grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:jwt-bearer'],
+  response_types: ['code'],
+  token_endpoint_auth_method: 'private_key_jwt',
+  token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
+}
+
+test('ChatGPT CIMD needs no registration, enforces PKCE and supports MCP, refresh and revocation', async () => {
+  const requests = []
+  const resolve = chatGPTClient(async (url, init) => {
+    requests.push({ url, redirect: init.redirect })
+    return Response.json(document, { headers: { 'Cache-Control': 'public, max-age=300' } })
+  })
+  await fixture(async (s) => {
+    const auth = await (await fetch(s.base + '/.well-known/oauth-authorization-server')).json()
+    expect(auth.client_id_metadata_document_supported).toBe(true)
+    expect(auth.authorization_response_iss_parameter_supported).toBe(true)
+    expect(auth.code_challenge_methods_supported).toEqual(['S256'])
+    expect(auth.token_endpoint_auth_methods_supported).toContain('none')
+    expect(auth.registration_endpoint).toBe(s.base + '/register')
+    for (const suffix of ['', '/mcp']) {
+      const resource = await (await fetch(s.base + '/.well-known/oauth-protected-resource' + suffix)).json()
+      expect(resource.authorization_servers).toEqual([auth.issuer])
+      expect(resource.resource).toBe(s.base + '/mcp')
+      expect(resource.scopes_supported).toEqual(['mail.read', 'mail.write', 'mail.send'])
+    }
+    const start = await s.begin('mail.read', clientId)
+    expect((await s.page('/accounts')).text).toContain('ChatGPT is requesting access')
+    await s.signIn()
+    const grant = await s.consent(start, false, s.accounts.list()[0].id)
+    expect(grant.client_id).toBe(clientId)
+    expect((await s.token({ ...grant, code_verifier: random() })).error).toBe('invalid_grant')
+    expect((await s.token({ ...grant, client_assertion: 'unsupported' })).error).toBe('invalid_client')
+    expect((await s.token({ ...grant, client_secret: 'unsupported' })).error).toBe('invalid_client')
+    const first = await s.token(grant)
+    expect(first.scope).toBe('mail.read')
+    const second = await s.token({
+      client_id: clientId,
+      grant_type: 'refresh_token',
+      refresh_token: first.refresh_token,
+      resource: grant.resource,
+    })
+    expect(second.access_token).toBeString()
+    const { client, call } = await s.mcp(second.access_token)
+    try {
+      expect((await client.listTools()).tools).toHaveLength(10)
+      expect((await call('get_profile')).email).toBe('alice@example.test')
+      expect((await call('list_accounts')).accounts).toHaveLength(1)
+    } finally {
+      await client.close()
+    }
+    const revoke = await s.page('/revoke', { client_id: clientId, token: second.refresh_token })
+    expect(revoke.status).toBe(200)
+    expect(
+      (await fetch(s.base + '/mcp', { headers: { Authorization: 'Bearer ' + second.access_token } })).status,
+    ).toBe(401)
+    expect(s.db.list('client')).toHaveLength(0)
+    expect(requests).toEqual([{ url: clientId, redirect: 'error' }])
+  }, resolve)
+})
+
+test('CIMD validates the exact ChatGPT URL and callback, with the same issuer on denial and SDK errors', async () => {
+  let requests = 0
+  await fixture(
+    async (s) => {
+      const params = {
+        client_id: clientId,
+        redirect_uri: redirect,
+        response_type: 'code',
+        code_challenge: hash(random()),
+        code_challenge_method: 'S256',
+        resource: s.base + '/mcp',
+        state: random(),
+      }
+      const request = (changes) => s.page('/authorize?' + new URLSearchParams({ ...params, ...changes }))
+      for (const id of ['https://other.example.test/client.json', clientId + '?test', clientId + '#test']) {
+        const result = await request({ client_id: id })
+        expect(result.status).toBe(400)
+        expect(result.location).toBeNull()
+      }
+      expect(requests).toBe(0)
+      const wrong = await request({ redirect_uri: 'https://chatgpt.com/connector/oauth/other' })
+      expect(wrong.status).toBe(400)
+      expect(wrong.location).toBeNull()
+      for (const result of [
+        await request({ code_challenge_method: 'plain' }),
+        await request({ resource: 'https://other.example.test/mcp' }),
+        await s.page('/authorize', { ...params, scope: 'unknown' }),
+      ]) {
+        const url = new URL(result.location)
+        expect(url.origin + url.pathname).toBe(redirect)
+        expect(url.searchParams.getAll('iss')).toEqual([s.base + '/'])
+        expect(url.searchParams.get('state')).toBe(params.state)
+        expect(url.searchParams.has('error')).toBe(true)
+        expect(url.searchParams.has('code')).toBe(false)
+      }
+      await request({})
+      const denial = await s.page('/consent', { decision: 'deny', csrf: (await s.page('/accounts')).csrf })
+      const url = new URL(denial.location)
+      expect(url.searchParams.get('iss')).toBe(s.base + '/')
+      expect(url.searchParams.get('error')).toBe('access_denied')
+      expect(url.searchParams.get('state')).toBe(params.state)
+    },
+    chatGPTClient(async () => {
+      requests++
+      return Response.json(document)
+    }),
+  )
+})
+
+test('ChatGPT metadata failures are closed, bounded and never permanently cached', async () => {
+  for (const response of [
+    Response.json({ ...document, client_id: 'https://other.example.test/' }),
+    Response.json({ ...document, redirect_uris: ['https://other.example.test/'] }),
+    Response.json({ ...document, token_endpoint_auth_methods_supported: ['private_key_jwt'] }),
+    Response.json({ ...document, client_name: '' }),
+    Response.json({ ...document, client_secret: 'unexpected' }),
+    Response.json({ ...document, extra: 'x'.repeat(17000) }),
+    Response.redirect('https://other.example.test/'),
+    new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
+  ]) {
+    const resolve = chatGPTClient(async () => response)
+    await expect(resolve()).rejects.toThrow('Could not verify')
+  }
+  let n = 0
+  const resolve = chatGPTClient(async () => {
+    n++
+    if (n === 1) throw Error('timeout')
+    return Response.json(document, { headers: { 'Cache-Control': 'no-store, max-age=300' } })
+  })
+  await expect(resolve()).rejects.toThrow('Could not verify')
+  await Promise.all([resolve(), resolve()])
+  expect(n).toBe(2)
+  await resolve()
+  expect(n).toBe(3)
+})
+
+test('confidential DCR clients still require the issued secret and can exchange codes', () =>
+  fixture(async (s) => {
+    const registration = await s.register(redirect, 'client_secret_post')
+    expect(registration.status).toBe(201)
+    const client = await registration.json()
+    expect(client.client_secret).toBeString()
+    const auth = await s.begin('mail.read', client.client_id)
+    await s.signIn()
+    const grant = await s.consent(auth, false)
+    expect((await s.token(grant)).error).toBe('invalid_client')
+    const token = await s.token({ ...grant, client_secret: client.client_secret })
+    expect(token.access_token).toBeString()
   }))
