@@ -85,5 +85,5 @@ export class UserError extends Error {}
 export function explain(error: unknown) {
   return error instanceof UserError
     ? error.message
-    : 'Ошибка соединения с почтовым сервером. Проверьте подключение и настройки.'
+    : 'Could not reach the mail server. Check your connection and server settings.'
 }

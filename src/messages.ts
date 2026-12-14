@@ -89,7 +89,7 @@ const summary = [
 const fields = [...summary, 'bcc', 'replyTo', 'messageId', 'inReplyTo', 'references', 'attachments']
 const role = (boxes: Mailbox[], name: string) => {
   const box = boxes.find((b) => b.role === name)
-  if (!box) throw new UserError('Сервер не сообщил папку с ролью ' + name + '.')
+  if (!box) throw new UserError('The server did not report a folder with the role ' + name + '.')
   return box.id
 }
 
@@ -98,7 +98,7 @@ async function get(mail: Mail, ids: string[], properties: string[], extra: objec
 }
 async function one(mail: Mail, emailId: string, properties = fields, extra: object = {}) {
   const email = (await get(mail, [emailId], properties, extra)).list[0]
-  if (!email || email.id !== emailId) throw new UserError('Письмо не найдено в выбранном аккаунте.')
+  if (!email || email.id !== emailId) throw new UserError('Message not found in the selected account.')
   return email
 }
 export async function search(mail: Mail, params: z.infer<typeof searchSchema>) {
@@ -155,7 +155,7 @@ export async function read(mail: Mail, emailId: string, maxBytes: number) {
 }
 export async function thread(mail: Mail, threadId: string, position: number) {
   const { list } = await mail.call<{ list: { emailIds: string[] }[] }>('Thread/get', { ids: [threadId] })
-  if (!list.length) throw new UserError('Цепочка не найдена.')
+  if (!list.length) throw new UserError('Thread not found.')
   const ids = list[0].emailIds
   const result = await get(mail, ids.slice(position, position + 30), summary)
   return {
@@ -167,8 +167,8 @@ export async function thread(mail: Mail, threadId: string, position: number) {
 export async function download(mail: Mail, emailId: string, blobId: string) {
   const email = await one(mail, emailId, ['id', 'attachments'])
   const part = email.attachments?.find((a) => a.blobId === blobId)
-  if (!part) throw new UserError('Вложение не найдено в этом письме.')
-  if (part.size > 512 * 1024) throw new UserError('Вложение больше 512 КиБ.')
+  if (!part) throw new UserError('Attachment not found in this message.')
+  if (part.size > 512 * 1024) throw new UserError('The attachment exceeds the 512 KiB limit.')
   return { part, bytes: await mail.attachment(blobId) }
 }
 
@@ -180,14 +180,16 @@ type SetResult = {
 }
 function created(result: SetResult) {
   if (!result.created?.item?.id)
-    throw new UserError('Операция отклонена сервером (' + (result.notCreated?.item?.type ?? 'unknown') + ').')
+    throw new UserError(
+      'The mail server rejected the request (' + (result.notCreated?.item?.type ?? 'unknown') + ').',
+    )
   return result.created.item.id
 }
 async function sender(mail: Mail, identityId: string) {
-  if (mail.readOnly) throw new UserError('Ящик доступен только для чтения.')
+  if (mail.readOnly) throw new UserError('This account is read-only.')
   const identity = (await mail.identities()).find((i) => i.id === identityId)
   if (!identity || !address.safeParse(identity.email).success)
-    throw new UserError('Обновите список адресов отправителя и выберите действующий identityId.')
+    throw new UserError('Refresh the sender list and select a valid identityId.')
   return identity.email
 }
 export async function draft(mail: Mail, input: z.infer<typeof draftSchema>) {
@@ -207,7 +209,7 @@ export async function draft(mail: Mail, input: z.infer<typeof draftSchema>) {
   }
   if (input.replyToEmailId) {
     const parent = await one(mail, input.replyToEmailId, ['id', 'messageId', 'references'])
-    if (!parent.messageId?.length) throw new UserError('У исходного письма нет Message-ID.')
+    if (!parent.messageId?.length) throw new UserError('The original message has no Message-ID.')
     item.inReplyTo = parent.messageId
     item.references = [...(parent.references ?? []), ...parent.messageId].slice(-60)
   }
@@ -242,10 +244,10 @@ export async function send(mail: Mail, input: z.infer<typeof sendSchema>, db: Va
     !matches(email.bcc, input.bcc) ||
     email.subject !== input.subject
   )
-    throw new UserError('Черновик, отправитель или получатели не совпадают. Проверьте письмо заново.')
+    throw new UserError('The draft, sender, or recipients do not match. Review the draft before sending.')
   const key = JSON.stringify([mail.account.id, input.emailId])
   if (db.get('submission', key))
-    throw new UserError('Этот черновик уже отправлялся. Проверьте папку отправленных.')
+    throw new UserError('A previous attempt to send this draft was recorded. Check your Sent folder.')
   // A timeout may happen after the server accepted the mail. Never retry blindly.
   db.put('submission', key, true, 7 * 86400)
   let result: SetResult
@@ -257,26 +259,26 @@ export async function send(mail: Mail, input: z.infer<typeof sendSchema>, db: Va
       },
     })
   } catch {
-    throw new UserError('Статус отправки неизвестен. Не повторяйте отправку, проверьте папку отправленных.')
+    throw new UserError('Delivery status is unknown. Check your Sent folder and do not retry.')
   }
   if (result.notCreated?.item) db.remove('submission', key)
   return { submissionId: created(result), emailId: email.id, from, status: 'submitted' }
 }
 export async function update(mail: Mail, input: z.infer<typeof updateSchema>) {
-  if (mail.readOnly) throw new UserError('Ящик доступен только для чтения.')
+  if (mail.readOnly) throw new UserError('This account is read-only.')
   const patch: Record<string, unknown> = {}
   if (input.seen !== undefined) patch['keywords/$seen'] = input.seen || null
   if (input.flagged !== undefined) patch['keywords/$flagged'] = input.flagged || null
   if (input.moveToMailboxId) {
     if (!(await mail.mailboxes()).some((b) => b.id === input.moveToMailboxId))
-      throw new UserError('Папка не найдена.')
+      throw new UserError('Folder not found.')
     patch.mailboxIds = { [input.moveToMailboxId]: true }
   }
-  if (!Object.keys(patch).length) throw new UserError('Не выбрано изменение.')
+  if (!Object.keys(patch).length) throw new UserError('Select at least one change.')
   const result = await mail.call<SetResult>('Email/set', { update: { [input.emailId]: patch } })
   if (!Object.hasOwn(result.updated ?? {}, input.emailId))
     throw new UserError(
-      'Не удалось изменить письмо (' + (result.notUpdated?.[input.emailId]?.type ?? 'unknown') + ').',
+      'Could not update the message (' + (result.notUpdated?.[input.emailId]?.type ?? 'unknown') + ').',
     )
   return { emailId: input.emailId, updated: true }
 }

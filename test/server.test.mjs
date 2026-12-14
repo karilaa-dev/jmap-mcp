@@ -164,7 +164,13 @@ test('discovery, registration allowlist, owner login, issuer and browser binding
 test('OAuth enforces PKCE, one-time code, refresh rotation, audience, read-only and revocation', () =>
   fixture(async (s) => {
     const auth = await s.begin()
+    const signIn = await s.page('/accounts')
+    expect(signIn.text).toContain('<html lang="en">')
+    expect(signIn.text).toContain('ChatGPT is requesting access to your email.')
     await s.signIn()
+    const consent = await s.page('/accounts')
+    expect(consent.text).toContain('Grant access to ChatGPT')
+    expect(consent.text).toContain('These permissions will also apply to accounts you add later.')
     const grant = await s.consent(auth, false)
     expect((await s.token({ ...grant, code_verifier: random() })).error).toBe('invalid_grant')
     const first = await s.token(grant)
@@ -209,7 +215,8 @@ test('MCP widget, fresh aliases, account isolation, text extraction, attachments
       const uri = tools.find((t) => t.name === 'list_accounts')._meta.ui.resourceUri
       const widget = (await client.readResource({ uri })).contents[0]
       expect(widget.mimeType).toBe('text/html;profile=mcp-app')
-      expect(widget.text).toContain('Добавить аккаунт')
+      expect(widget.text).toContain('<html lang="en">')
+      expect(widget.text).toContain('Add account')
       expect(widget.text).toContain(s.base + '/accounts/add')
       expect(widget.text).not.toContain(token.access_token)
       const first = (await call('list_accounts')).accounts[0]

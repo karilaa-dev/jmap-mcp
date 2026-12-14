@@ -53,7 +53,7 @@ export function allowed(provider: Provider, address: string) {
     url.hash ||
     ![provider.origin, ...provider.allowedOrigins].includes(url.origin)
   )
-    throw new UserError('Почтовый сервер вернул адрес вне списка разрешённых хостов.')
+    throw new UserError('The mail server returned a URL outside the list of allowed origins.')
   return url
 }
 async function request(p: Provider, address: string, init: RequestInit = {}, follow = false) {
@@ -66,7 +66,7 @@ async function request(p: Provider, address: string, init: RequestInit = {}, fol
     await r.body?.cancel()
     url = allowed(p, new URL(location, url).href)
   }
-  throw new UserError('Слишком много перенаправлений JMAP.')
+  throw new UserError('Too many redirects during JMAP discovery.')
 }
 async function readBytes(r: Response, limit = 8 * 1024 * 1024) {
   const chunks: Uint8Array[] = []
@@ -74,7 +74,7 @@ async function readBytes(r: Response, limit = 8 * 1024 * 1024) {
   if (r.body)
     for await (const bytes of r.body) {
       size += bytes.length
-      if (size > limit) throw new UserError('Превышен лимит размера ответа.')
+      if (size > limit) throw new UserError('The response exceeds the size limit.')
       chunks.push(bytes)
     }
   return Buffer.concat(chunks)
@@ -82,8 +82,8 @@ async function readBytes(r: Response, limit = 8 * 1024 * 1024) {
 async function json(r: Response) {
   if (!r.ok) {
     await r.body?.cancel()
-    if (r.status === 401) throw new UserError('Войдите в почтовый аккаунт повторно.')
-    throw new UserError(`Почтовый сервер вернул HTTP ${r.status}.`)
+    if (r.status === 401) throw new UserError('Sign in to your email account again.')
+    throw new UserError(`The mail server returned HTTP ${r.status}.`)
   }
   return JSON.parse((await readBytes(r)).toString())
 }
@@ -107,7 +107,7 @@ export async function beginLogin(c: Config, p: Provider, state: string, link: bo
       typeof meta.authorization_endpoint !== 'string' ||
       typeof meta.token_endpoint !== 'string'
     )
-      throw new UserError('Проверьте issuer и адреса OAuth в настройках провайдера.')
+      throw new UserError('Check the OAuth issuer and endpoint URLs in the provider settings.')
     endpoints = {
       issuer,
       authorize: meta.authorization_endpoint,
@@ -152,7 +152,9 @@ async function exchange(
   }
   const r = await request(p, endpoint, { method: 'POST', headers, body })
   if ([400, 401, 403].includes(r.status))
-    throw new UserError('Сервер отклонил OAuth. Проверьте client_id, callback и войдите заново.')
+    throw new UserError(
+      'The mail server rejected the OAuth request. Check the client ID and callback URL, then sign in again.',
+    )
   const token = z
     .object({
       access_token: z.string().min(1),
@@ -179,7 +181,7 @@ async function session(p: Provider, token: string) {
   allowed(p, s.apiUrl)
   const primary = s.primaryAccounts[MAIL]
   if (!primary || !s.accounts[primary]?.accountCapabilities[MAIL])
-    throw new UserError('У аккаунта нет основной почты JMAP Mail.')
+    throw new UserError('This login has no primary JMAP Mail account.')
   return s
 }
 
@@ -204,7 +206,7 @@ export class Mail {
   async call<T>(name: string, args: Json): Promise<T> {
     const submission = name.startsWith('Identity/') || name.startsWith('EmailSubmission/')
     if (submission && !this.canSubmit)
-      throw new UserError('Сервер не объявил JMAP Submission для этого ящика.')
+      throw new UserError('The server does not advertise JMAP Submission for this account.')
     const payload = {
       using: submission ? [CORE, MAIL, SUBMIT] : [CORE, MAIL],
       methodCalls: [[name, { ...args, accountId: this.account.accountId }, 'm']],
@@ -221,7 +223,7 @@ export class Mail {
       const reason = String(value.type ?? 'invalidResponse')
         .replace(/[^a-zA-Z]/g, '')
         .slice(0, 60)
-      throw new UserError(`Ошибка ${name} (${reason}).`)
+      throw new UserError(`${name} failed (${reason}).`)
     }
     return value
   }
@@ -244,7 +246,7 @@ export class Mail {
   }
   async attachment(blobId: string) {
     const template = this.session.downloadUrl
-    if (!template) throw new UserError('Сервер не сообщил downloadUrl.')
+    if (!template) throw new UserError('The server did not provide a downloadUrl.')
     const values: Record<string, string> = {
       accountId: this.account.accountId,
       blobId,
@@ -255,7 +257,7 @@ export class Mail {
       encodeURIComponent(values[key]),
     )
     const r = await request(this.provider, url, { headers: { Authorization: this.authorization } }, true)
-    if (!r.ok) throw new UserError('Не удалось получить вложение.')
+    if (!r.ok) throw new UserError('Could not download the attachment.')
     return readBytes(r, 512 * 1024)
   }
 }
@@ -272,7 +274,7 @@ export class Accounts {
   // All tool calls, including direct lookups by ID, are scoped to the OAuth grant.
   view(target: string) {
     const bound = target === 'all' ? undefined : this.db.get<Account>('account', target)
-    if (target !== 'all' && !bound) throw new UserError('Аккаунт отключён.')
+    if (target !== 'all' && !bound) throw new UserError('This account has been disconnected.')
     return {
       profile: bound
         ? {
@@ -280,24 +282,25 @@ export class Accounts {
             name: bound.username,
             ...(bound.username.includes('@') ? { email: bound.username } : {}),
           }
-        : { id: this.db.get<string>('config', 'aggregateProfile'), nickname: 'Все почтовые аккаунты' },
+        : { id: this.db.get<string>('config', 'aggregateProfile'), nickname: 'All email accounts' },
       list: () => (bound ? [bound] : this.list()),
       open: async (id: string) => {
-        if (bound && id !== bound.id) throw new UserError('Аккаунт не входит в это подключение.')
+        if (bound && id !== bound.id)
+          throw new UserError('This connection does not have access to that account.')
         return this.open(id)
       },
     }
   }
   provider(id: string) {
     const p = this.c.providers.find((p) => p.id === id)
-    if (!p) throw new UserError('Провайдер не настроен.')
+    if (!p) throw new UserError('This provider has not been configured.')
     return p
   }
   async finish(login: Login, code: string, iss: unknown, owner: boolean) {
     const p = this.provider(login.provider)
     const { issuer, token, requireIssuer } = login.endpoints
     if ((requireIssuer || iss !== undefined) && issuer !== iss)
-      throw new UserError('Не совпал издатель кода OAuth.')
+      throw new UserError('The OAuth issuer does not match the configured provider.')
     const tokens = await exchange(p, token, {
       grant_type: 'authorization_code',
       code,
@@ -305,11 +308,11 @@ export class Accounts {
       redirect_uri: this.c.base + '/oauth/callback',
     })
     const s = await session(p, tokens.access)
-    if (!s) throw new UserError('Почтовый сервер отклонил токен.')
+    if (!s) throw new UserError('The mail server rejected the access token.')
     const accountId = s.primaryAccounts[MAIL]
     const pin = this.db.get<string>('config', 'ownerAccount')
     if (owner && (p !== this.c.providers[0] || s.username !== this.c.owner || (pin && pin !== accountId)))
-      throw new UserError('Войдите под основным логином владельца сервера.')
+      throw new UserError('Sign in with the primary email account of the server owner.')
     if (owner && !pin) this.db.put('config', 'ownerAccount', accountId)
     const previous = this.list().find(
       (a) => a.provider === p.id && a.origin === p.origin && a.accountId === accountId,
@@ -334,16 +337,16 @@ export class Accounts {
   }
   private async refresh(a: Account, p: Provider): Promise<Account> {
     const current = this.db.get<Account>('account', a.id)
-    if (!current) throw new UserError('Аккаунт отключён.')
+    if (!current) throw new UserError('This account has been disconnected.')
     if (current.tokens.access !== a.tokens.access) return current
     const pending = this.refreshing.get(a.id)
     if (pending) return pending
     const token = a.tokens.refresh
-    if (!token) throw new UserError('Войдите в почтовый аккаунт повторно.')
+    if (!token) throw new UserError('Sign in to your email account again.')
     const job = exchange(p, a.tokenEndpoint, { grant_type: 'refresh_token', refresh_token: token }, token)
       .then((tokens) => {
         const latest = this.db.get<Account>('account', a.id)
-        if (!latest) throw new UserError('Аккаунт отключён.')
+        if (!latest) throw new UserError('This account has been disconnected.')
         if (latest.tokens.access !== a.tokens.access) return latest
         const updated = { ...a, tokens }
         this.db.put('account', a.id, updated)
@@ -355,9 +358,9 @@ export class Accounts {
   }
   async open(id: string) {
     let a = this.db.get<Account>('account', id)
-    if (!a) throw new UserError('Аккаунт не найден. Обновите список аккаунтов.')
+    if (!a) throw new UserError('Account not found. Refresh the account list.')
     const p = this.provider(a.provider)
-    if (a.origin !== p.origin) throw new UserError('Изменился адрес провайдера. Подключите ящик заново.')
+    if (a.origin !== p.origin) throw new UserError('The provider URL has changed. Reconnect this account.')
     const expired = a.tokens.expires <= now() + 15
     if (expired) a = await this.refresh(a, p)
     let s = await session(p, a.tokens.access)
@@ -366,7 +369,7 @@ export class Accounts {
       s = await session(p, a.tokens.access)
     }
     if (!s || s.primaryAccounts[MAIL] !== a.accountId || s.username !== a.username)
-      throw new UserError('Нужен повторный вход в почтовый аккаунт.')
+      throw new UserError('Sign in to your email account again.')
     return new Mail(p, a, s)
   }
 }

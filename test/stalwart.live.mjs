@@ -27,7 +27,7 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
     }
     const auth = await service.begin()
     const aliceLogin = await service.login(loginServer, 'alice')
-    expect(aliceLogin.text).not.toContain('Не удалось')
+    expect(aliceLogin.text).not.toContain('Unable to continue')
     expect(aliceLogin.status).toBe(303)
     const grant = await service.consent(auth)
     const tokens = await service.token(grant)
@@ -66,12 +66,12 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
         accountId: a.id,
         identityId: alias.id,
         to: ['bob-alias@example.test'],
-        body: 'Проверка доставки в локальный ящик',
-        subject: 'Привет от JMAP',
+        body: 'Checking local delivery — sent from an alias.',
+        subject: 'Hello from JMAP',
       })
       const { status: _, ...envelope } = draft
       expect((await call('read_email', { accountId: a.id, emailId: draft.emailId })).email.body).toContain(
-        'Проверка',
+        'Checking local delivery —',
       )
       expect((await call('send_draft', envelope)).status).toBe('submitted')
       let match
@@ -83,7 +83,7 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       expect(match?.from[0].email).toBe('alice-alias@example.test')
       const read = { accountId: bob.accountId, emailId: match.id }
       const received = (await call('read_email', read)).email
-      expect(received.body).toContain('Проверка')
+      expect(received.body).toContain('Checking local delivery —')
       expect(received.matchingIdentities[0].email).toBe('bob-alias@example.test')
       expect((await call('get_thread', { accountId: bob.accountId, threadId: match.threadId })).total).toBe(1)
       expect((await call('update_email', { ...read, seen: true })).updated).toBe(true)
@@ -92,8 +92,8 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
         identityId: received.matchingIdentities[0].id,
         to: [alias.email],
         replyToEmailId: match.id,
-        body: 'Ответ',
-        subject: 'Re: Привет от JMAP',
+        body: 'Thanks for the message.',
+        subject: 'Re: Hello from JMAP',
       })
       const replyMail = await call('read_email', { accountId: bob.accountId, emailId: reply.emailId })
       expect(replyMail.email.inReplyTo).toHaveLength(1)

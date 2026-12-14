@@ -14,16 +14,16 @@ add.addEventListener('click', async (event) => {
     const opened = await app.openLink({ url: add.href })
     if (opened.isError) throw Error()
     status.textContent = individual
-      ? 'В настройках JMAP Mail выберите добавление аккаунта.'
-      : 'После входа нажмите «Обновить».'
+      ? 'Select Add account in the JMAP Mail settings.'
+      : 'After signing in, select Refresh.'
   } catch {
-    status.textContent = 'Откройте панель в браузере ' + add.href
+    status.textContent = 'Open this link in your browser to continue. ' + add.href
   }
 })
 type Linked = { username: string; error?: string; identities?: Array<{ email: string }> }
 function paint(data?: Record<string, unknown>) {
   if (!Array.isArray(data?.accounts)) {
-    status.textContent = 'Не удалось загрузить аккаунты.'
+    status.textContent = 'Could not load accounts.'
     return
   }
   individual = data.mode === 'individual'
@@ -39,7 +39,7 @@ function paint(data?: Record<string, unknown>) {
     login.textContent = account.username
     const aliases = document.createElement('div')
     if (account.error || !account.identities?.length)
-      aliases.textContent = account.error ?? 'Нет адресов отправителя'
+      aliases.textContent = account.error ?? 'No sender addresses available'
     for (const { email } of account.identities ?? []) {
       const chip = document.createElement('span')
       chip.textContent = email
@@ -50,15 +50,15 @@ function paint(data?: Record<string, unknown>) {
     list.append(row)
   }
   status.textContent = individual
-    ? 'Добавить второй профиль можно в настройках JMAP Mail в ChatGPT.'
+    ? 'To add another profile, open the JMAP Mail settings in ChatGPT.'
     : data.accounts.length
       ? ''
-      : 'Подключите первый ящик.'
+      : 'Connect your first email account.'
   const permissions = data.permissions as string[]
   document.querySelector('small')!.textContent = [
-    'Чтение',
-    permissions.includes('mail.write') ? 'Изменения' : '',
-    permissions.includes('mail.send') ? 'Отправка' : '',
+    'Read',
+    permissions.includes('mail.write') ? 'Write' : '',
+    permissions.includes('mail.send') ? 'Send' : '',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -75,5 +75,5 @@ reload.onclick = async () => {
   }
 }
 app.connect().catch(() => {
-  status.textContent = 'Откройте панель аккаунтов в браузере.'
+  status.textContent = 'Open the account settings in your browser.'
 })

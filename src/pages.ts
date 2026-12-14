@@ -14,7 +14,7 @@ const escape = (s: string) =>
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;')
 function page(heading: string, body: string) {
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>${heading} · JMAP Mail</title><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/mail.css"></head>
     <body><main><header><img src="/icon.svg" alt="" width="36" height="36">JMAP Mail</header>
     <h1>${heading}</h1>${body}</main></body></html>`
@@ -31,8 +31,8 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
       .status(400)
       .send(
         page(
-          'Не удалось продолжить',
-          `<p role="alert">${escape(explain(error))}</p><a href="/accounts">К аккаунтам</a>`,
+          'Unable to continue',
+          `<p role="alert">${escape(explain(error))}</p><a href="/accounts">Back to accounts</a>`,
         ),
       )
   router.get('/', (_req, res) => res.redirect('/accounts'))
@@ -53,14 +53,14 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
       )
     const client = pending && (chatGPT(pending.redirect) ? 'ChatGPT' : escape(new URL(pending.redirect).host))
     const cancel = pending
-      ? form('consent', '<button class="quiet" name="decision" value="deny">Отмена</button>', 'Отмена')
+      ? form('consent', '<button class="quiet" name="decision" value="deny">Cancel</button>', 'Cancel')
       : ''
     if (!active) {
       res.send(
         page(
-          'Вход владельца',
-          `<p>${client ? client + ' запрашивает доступ к почте. ' : ''}Войдите через основной почтовый аккаунт. Пароль останется у провайдера.</p>
-       ${add(0, 'Войти через ' + c.providers[0].name)}${cancel}<footer>${escape(new URL(c.providers[0].origin).host)}</footer>`,
+          'Owner sign-in',
+          `<p>${client ? client + ' is requesting access to your email. ' : ''}Sign in with your primary email account. Your password stays with your mail provider.</p>
+       ${add(0, 'Sign in with ' + c.providers[0].name)}${cancel}<footer>${escape(new URL(c.providers[0].origin).host)}</footer>`,
         ),
       )
       return
@@ -74,17 +74,17 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
           const identities = await mail.identities()
           addresses = identities.length
             ? identities.map((i) => `<span class="alias">${escape(i.email)}</span>`).join('')
-            : 'Нет адресов отправителя'
+            : 'No sender addresses available'
         } catch (e) {
           addresses = escape(explain(e))
         }
         return `<li><div class="row"><strong>${escape(a.username)}</strong><small>${escape(new URL(a.origin).host)}</small></div><div class="aliases">${addresses}</div>
-        <details><summary>Отключить</summary><p>Этот ящик станет недоступен всем клиентам. Письма останутся на сервере.</p>
-        ${form('unlink', `<button class="danger" name="id" value="${a.id}">Отключить ящик</button>`, 'Отключить ' + a.username)}</details></li>`
+        <details><summary>Disconnect</summary><p>All connected clients will lose access to this account. Your email will stay on the mail server.</p>
+        ${form('unlink', `<button class="danger" name="id" value="${a.id}">Disconnect account</button>`, 'Disconnect ' + a.username)}</details></li>`
       }),
     )
     const connect = c.providers
-      .map((p, i) => add(i, c.providers.length === 1 ? 'Добавить аккаунт' : 'Добавить через ' + p.name))
+      .map((p, i) => add(i, c.providers.length === 1 ? 'Add account' : 'Add account with ' + p.name))
       .join('')
     const options = linked
       .map(
@@ -93,22 +93,22 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
       )
       .join('')
     const permit = pending
-      ? `<section><h2>Доступ для ${client}</h2><p>Выберите ящик и разрешения. Для отдельного профиля в ChatGPT укажите один аккаунт.</p>
+      ? `<section><h2>Grant access to ${client}</h2><p>Choose an account and permissions. Select a single account to give it a separate profile in ChatGPT.</p>
       ${form(
         'consent',
-        `<fieldset><legend>Почта для этого подключения</legend>${options}
-      <label><input type="radio" name="target" value="all" required><span>Все аккаунты<small>Права ниже будут действовать и для будущих ящиков</small></span></label></fieldset>
-      <fieldset><legend>Разрешения</legend>${pending.permissions.map((s) => `<label><input type="checkbox" name="permissions" value="${s}" ${s === 'mail.read' ? 'checked disabled' : ''}>${s === 'mail.read' ? 'Искать и читать письма' : s === 'mail.write' ? 'Создавать черновики, менять папки и отметки' : 'Отправлять письма из черновиков'}</label>`).join('')}</fieldset><button name="decision" value="allow">Разрешить доступ</button>`,
-        'Доступ к почте',
+        `<fieldset><legend>Accounts for this connection</legend>${options}
+      <label><input type="radio" name="target" value="all" required><span>All accounts<small>These permissions will also apply to accounts you add later.</small></span></label></fieldset>
+      <fieldset><legend>Permissions</legend>${pending.permissions.map((s) => `<label><input type="checkbox" name="permissions" value="${s}" ${s === 'mail.read' ? 'checked disabled' : ''}>${s === 'mail.read' ? 'Search and read email and attachments' : s === 'mail.write' ? 'Create drafts, move messages, mark them as read or unread, and add or remove stars' : 'Send email from saved drafts'}</label>`).join('')}</fieldset><button name="decision" value="allow">Allow access</button>`,
+        'Email access',
       )}${cancel}</section>`
       : ''
     res.send(
       page(
-        'Почтовые аккаунты',
-        `<p>Для каждого аккаунта нужен отдельный вход. Адреса отправителя обновляются с почтового сервера.</p>
+        'Email accounts',
+        `<p>Sign in to each account separately. JMAP Mail retrieves the available sender addresses from your mail server.</p>
        <ul role="list">${items.join('')}</ul>${connect}${permit}
-       <footer>${form('logout', '<button class="quiet">Выйти из панели</button>', 'Выход')}
-       <details><summary>Отозвать доступ MCP</summary><p>Для доступа из ChatGPT и других клиентов потребуется новое разрешение.</p>${form('revoke-all', '<button class="danger">Отозвать все разрешения</button>', 'Отзыв разрешений')}</details></footer>`,
+       <footer>${form('logout', '<button class="quiet">Sign out of account settings</button>', 'Sign out')}
+       <details><summary>Revoke MCP access</summary><p>ChatGPT and other clients will need your permission to reconnect.</p>${form('revoke-all', '<button class="danger">Revoke all permissions</button>', 'Revoke permissions')}</details></footer>`,
       ),
     )
   })
@@ -116,9 +116,9 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
     try {
       const flow = typeof req.query.state === 'string' && db.take<Flow>('login', req.query.state)
       if (!flow || flow.browser !== get(req, 'browser') || (!flow.owner && flow.session !== session(req)))
-        throw new UserError('Вход устарел. Начните заново в том же браузере.')
+        throw new UserError('This sign-in request has expired. Start again in the same browser.')
       if (typeof req.query.code !== 'string')
-        throw new UserError('Вход отменён или почтовый сервер не выдал код.')
+        throw new UserError('Sign-in was canceled or the mail server did not return an authorization code.')
       await accounts.finish(flow.login, req.query.code, req.query.iss, flow.owner)
       if (flow.owner) {
         const key = random()
@@ -141,11 +141,11 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
           req.body?.csrf !== csrf(req, browser) ||
           (req.headers.origin && req.headers.origin !== c.base)
         )
-          throw new UserError('Обновите страницу и попробуйте снова.')
+          throw new UserError('Refresh the page and try again.')
         const active = session(req)
         if (req.path === '/connect') {
           const p = accounts.provider(req.body.provider)
-          if (!active && p !== c.providers[0]) throw new UserError('Сначала войдите как владелец.')
+          if (!active && p !== c.providers[0]) throw new UserError('Sign in as the server owner first.')
           const state = random()
           const { url, login } = await beginLogin(c, p, state, !!active)
           db.put('login', state, { login, browser, owner: !active, session: active }, 600)
@@ -154,14 +154,14 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
         }
         if (req.path === '/consent') {
           const allow = req.body.decision === 'allow'
-          if (allow && !active) throw new UserError('Сначала войдите как владелец.')
+          if (allow && !active) throw new UserError('Sign in as the server owner first.')
           const permissions = ['mail.read', ...[req.body.permissions].flat()]
           const redirect = oauth.complete(get(req, 'consent'), allow, permissions, req.body.target)
           cookie(c, res, 'consent', '', 0)
           res.redirect(303, redirect)
           return
         }
-        if (!active) throw new UserError('Время сеанса истекло.')
+        if (!active) throw new UserError('Your session has expired.')
         if (req.path === '/unlink' && typeof req.body.id === 'string') db.remove('account', req.body.id)
         if (req.path === '/revoke-all') oauth.revokeAll()
         if (req.path === '/logout') {
