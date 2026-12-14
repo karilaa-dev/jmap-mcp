@@ -1,0 +1,91 @@
+import { resolve } from 'node:path'
+import express, { type ErrorRequestHandler } from 'express'
+import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
+import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js'
+import { type Config, scopes } from './config.ts'
+import { Accounts } from './mail.ts'
+import { OAuth } from './oauth.ts'
+import { Vault } from './vault.ts'
+import { pages } from './pages.ts'
+import { mcp } from './mcp.ts'
+
+export async function createApp(c: Config) {
+  const db = new Vault(c)
+  const accounts = new Accounts(c, db)
+  const oauth = new OAuth(c, db)
+  const app = express()
+  app.disable('x-powered-by')
+  // Only a directly attached local reverse proxy may supply the client address.
+  app.set('trust proxy', 'loopback, linklocal, uniquelocal')
+  app.use((_req, res, next) => {
+    res.set({
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'same-origin',
+      'Content-Security-Policy':
+        "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    })
+    next()
+  })
+  app.get('/healthz', (_req, res) => res.json({ ok: true }))
+  for (const asset of ['icon.svg', 'mail.css'])
+    app.get('/' + asset, (_req, res) => res.sendFile(resolve(import.meta.dir, '../public', asset)))
+  app.get('/.well-known/oauth-protected-resource', (_req, res) =>
+    res.set('Access-Control-Allow-Origin', '*').json({
+      resource: c.resource,
+      authorization_servers: [c.base + '/'],
+      scopes_supported: scopes,
+      resource_name: 'JMAP Mail',
+    }),
+  )
+  app.use(
+    mcpAuthRouter({
+      provider: oauth,
+      issuerUrl: new URL(c.base),
+      resourceServerUrl: new URL(c.resource),
+      resourceName: 'JMAP Mail',
+      scopesSupported: scopes,
+      clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
+    }),
+  )
+  app.use(
+    '/mcp',
+    (req, res, next) => {
+      const origin = req.get('Origin')
+      if (origin && origin !== c.base && origin !== 'https://chatgpt.com') {
+        res.sendStatus(403)
+        return
+      }
+      next()
+    },
+    requireBearerAuth({
+      verifier: oauth,
+      expectedResource: new URL(c.resource),
+      resourceMetadataUrl: c.base + '/.well-known/oauth-protected-resource/mcp',
+    }),
+  )
+  app.post('/mcp', express.json({ limit: '1mb' }), await mcp(c, db, accounts))
+  app.all('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405))
+  app.use(express.urlencoded({ extended: false, limit: '16kb' }), pages(c, db, accounts, oauth))
+  const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
+    if (res.headersSent) {
+      res.end()
+      return
+    }
+    res
+      .status(error.status === 413 ? 413 : error.status === 400 ? 400 : 500)
+      .json({ error: 'request_failed' })
+  }
+  app.use(handleError)
+  const timer = setInterval(() => db.clean(), 600000)
+  timer.unref()
+  return {
+    app,
+    db,
+    accounts,
+    close() {
+      clearInterval(timer)
+      db.close()
+    },
+  }
+}
