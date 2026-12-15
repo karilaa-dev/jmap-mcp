@@ -91,7 +91,7 @@ export async function createApp(c: Config, resolveChatGPT = chatGPTClient(), out
   )
   app.post('/mcp', express.json({ limit: '1mb' }), await mcp(c, db, accounts, outbound, events))
   app.all('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405))
-  app.use(express.urlencoded({ extended: false, limit: '16kb' }), pages(c, db, accounts, oauth))
+  app.use(express.urlencoded({ extended: false, limit: '16kb' }), pages(c, db, accounts, oauth, events))
   const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
     if (res.headersSent) {
       res.end()
@@ -104,18 +104,13 @@ export async function createApp(c: Config, resolveChatGPT = chatGPTClient(), out
   app.use(handleError)
   const timer = setInterval(() => db.clean(), 600000)
   timer.unref()
-  const monitor = setInterval(
-    () => void events.tick().catch(() => console.warn('Could not check mail subscriptions.')),
-    30000,
-  )
-  monitor.unref()
+  events.start()
   return {
     app,
     db,
     accounts,
     events,
     close() {
-      clearInterval(monitor)
       events.close()
       clearInterval(timer)
       db.close()

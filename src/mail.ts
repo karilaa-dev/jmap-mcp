@@ -10,6 +10,7 @@ export const CORE = 'urn:ietf:params:jmap:core',
 const sessionSchema = z.object({
   username: z.string().min(1),
   apiUrl: z.string(),
+  eventSourceUrl: z.string().nullish(),
   uploadUrl: z.string().optional(),
   downloadUrl: z.string().optional(),
   primaryAccounts: z.record(z.string(), z.string()),
@@ -60,7 +61,7 @@ export function allowed(provider: Provider, address: string) {
   return url
 }
 async function request(p: Provider, address: string, init: RequestInit = {}, follow = false) {
-  const signal = AbortSignal.timeout(15000)
+  const signal = init.signal ?? AbortSignal.timeout(15000)
   let url = allowed(p, address)
   for (let hop = 0; hop <= 4; hop++) {
     const r = await fetch(url, { ...init, signal, redirect: 'manual' })
@@ -228,6 +229,38 @@ export class Mail {
       throw new JmapError(name, reason)
     }
     return value
+  }
+  eventSourceUrl() {
+    const template = this.session.eventSourceUrl
+    if (!template) throw new UserError('The mail server does not advertise JMAP EventSource.')
+    const params: Record<string, string> = { types: 'Email', closeafter: 'no', ping: '30' }
+    const url = template.replace(/\{(types|closeafter|ping)\}/g, (_, key) => params[key])
+    return allowed(this.provider, url).href
+  }
+  async eventStream(signal: AbortSignal, lastId?: string) {
+    const response = await request(
+      this.provider,
+      this.eventSourceUrl(),
+      {
+        signal,
+        headers: {
+          Authorization: this.authorization,
+          Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          ...(lastId ? { 'Last-Event-ID': lastId } : {}),
+        },
+      },
+      true,
+    )
+    if (
+      response.status !== 200 ||
+      !response.body ||
+      response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream'
+    ) {
+      await response.body?.cancel()
+      throw new UserError('Could not open the JMAP event stream.')
+    }
+    return response.body
   }
   async mailboxes() {
     return (

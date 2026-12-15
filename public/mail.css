@@ -112,6 +112,15 @@ li {
   border-radius: 0.5rem;
   max-width: 100%;
 }
+.monitor,
+.monitor small {
+  display: block;
+  margin-top: 0.5rem;
+}
+.monitor small {
+  margin: 0 0 0.75rem 1rem;
+  font-variant-numeric: tabular-nums;
+}
 form + form {
   margin-top: 0.45rem;
 }

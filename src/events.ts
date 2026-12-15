@@ -3,6 +3,7 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { readBytes } from './http.ts'
 import { type Accounts, JmapError } from './mail.ts'
+import { MailStream } from './push.ts'
 import { baseline, changes, id, role } from './messages.ts'
 import { destination, type Outbound } from './outbound.ts'
 import { hash, now, random, type Vault } from './vault.ts'
@@ -50,7 +51,11 @@ type Subscription = Signing & {
   family: string
   accountId: string
   from?: string
-  expires: number
+  expires: number | null
+  renewedAt?: string
+  deliveredAt?: string
+  historyResetAt?: string
+  failedAt?: string
   verified: number
   state: string
   queue: Item[]
@@ -111,16 +116,176 @@ async function verify(request: Outbound, destination: Signing) {
   throw new McpError(-32015, 'Callback verification failed.', { reason: 'challenge_failed' })
 }
 
+type Worker = {
+  accountId: string
+  revision: string
+  busy: boolean
+  pending: boolean
+  failures: number
+  retry?: ReturnType<typeof setTimeout>
+}
+
+function expiration(sub: Subscription) {
+  return sub.expires === null ? null : new Date(sub.expires * 1000).toISOString()
+}
+
 export class MailEvents {
-  private running = false
+  private streams = new Map<string, MailStream>()
+  private workers = new Map<string, Worker>()
+  private expiry?: ReturnType<typeof setTimeout>
+  private unsubscribe?: () => void
   private stopped = false
   constructor(
     private db: Vault,
     private manager: Accounts,
     private request: Outbound,
   ) {}
+
+  start() {
+    this.unsubscribe = this.db.onRemove((removed) => {
+      if (removed === 'family' || removed === 'account') this.reconcile()
+    })
+    this.reconcile()
+  }
   close() {
     this.stopped = true
+    this.unsubscribe?.()
+    clearTimeout(this.expiry)
+    for (const stream of this.streams.values()) stream.close()
+    for (const worker of this.workers.values()) clearTimeout(worker.retry)
+    this.streams.clear()
+    this.workers.clear()
+  }
+
+  status(family: string | null, accountId: string) {
+    const subscriptions = this.db
+      .list<Subscription>(kind)
+      .filter((sub) => (family === null || sub.family === family) && sub.accountId === accountId)
+      .map((sub) => ({
+        filter: sub.from ? 'sender' : 'all',
+        refreshBefore: expiration(sub),
+        lastRenewedAt: sub.renewedAt ?? null,
+        lastDeliveredAt: sub.deliveredAt ?? null,
+        historyResetAt: sub.historyResetAt ?? null,
+        lastFailedAt: sub.failedAt ?? null,
+        syncRetrying: !!this.workers.get(sub.id)?.failures,
+        pending: sub.queue.length,
+      }))
+    const stream = subscriptions.length ? this.streams.get(accountId) : undefined
+    return {
+      stream: stream?.status ?? 'inactive',
+      connectedAt: stream?.status === 'connected' ? stream.connectedAt : null,
+      lastChangeAt: stream?.lastChangeAt ?? null,
+      subscriptions,
+    }
+  }
+
+  // Membership changes and lease deadlines only touch SQLite. No periodic
+  // mailbox checks. A subscription can share a stream but never its cursor.
+  private reconcile() {
+    if (this.stopped) return
+    clearTimeout(this.expiry)
+    const ids = new Set<string>(),
+      accounts = new Set<string>()
+    let expiry = Infinity
+    for (const sub of this.db.list<Subscription>(kind)) {
+      const grant = this.db.expiresAt('family', sub.family)
+      if (
+        !grant ||
+        !this.db.get('account', sub.accountId) ||
+        (sub.expires !== null && sub.expires <= now())
+      ) {
+        this.db.remove(kind, sub.id)
+        continue
+      }
+      expiry = Math.min(expiry, grant, sub.expires ?? Infinity)
+      ids.add(sub.id)
+      accounts.add(sub.accountId)
+      let worker = this.workers.get(sub.id)
+      if (worker?.revision === sub.revision) continue
+      if (!worker) {
+        worker = {
+          accountId: sub.accountId,
+          revision: sub.revision,
+          busy: false,
+          pending: false,
+          failures: 0,
+        }
+        this.workers.set(sub.id, worker)
+      }
+      worker.revision = sub.revision
+      // A new subscription may have joined an already open stream. A saved
+      // delivery can also resume immediately, even if Stalwart is offline.
+      if (this.streams.get(sub.accountId)?.status === 'connected' || sub.queue.length)
+        this.wake(sub.id, worker)
+    }
+    for (const [id, worker] of this.workers) {
+      if (!ids.has(id)) {
+        clearTimeout(worker.retry)
+        this.workers.delete(id)
+      }
+    }
+    for (const [accountId, stream] of this.streams) {
+      if (!accounts.has(accountId)) {
+        stream.close()
+        this.streams.delete(accountId)
+      }
+    }
+    for (const accountId of accounts) {
+      if (this.streams.has(accountId)) continue
+      const stream = new MailStream(this.manager, accountId, () => {
+        for (const [id, worker] of this.workers) if (worker.accountId === accountId) this.wake(id, worker)
+      })
+      this.streams.set(accountId, stream)
+      stream.start()
+    }
+    if (Number.isFinite(expiry)) {
+      // Bun/Node timers use a signed 32-bit millisecond delay.
+      this.expiry = setTimeout(
+        () => this.reconcile(),
+        Math.min(2_147_483_647, Math.max(1, expiry * 1000 - Date.now())),
+      )
+      this.expiry.unref()
+    }
+  }
+
+  private wake(id: string, worker: Worker) {
+    worker.pending = true
+    if (!worker.busy && !worker.retry) void this.run(id, worker)
+  }
+
+  private async run(id: string, worker: Worker) {
+    worker.busy = true
+    let retryAt = 0
+    try {
+      while (worker.pending && this.workers.get(id) === worker) {
+        worker.pending = false
+        const sub = this.db.get<Subscription>(kind, id)
+        if (!sub) return
+        await this.process(sub)
+        worker.failures = 0
+        if (worker.revision === sub.revision && sub.queue[0]?.retryAt) {
+          retryAt = sub.queue[0].retryAt
+          break
+        }
+      }
+    } catch {
+      if (!worker.failures)
+        console.warn('Could not synchronize a mail event. Retrying from the saved checkpoint.')
+      retryAt = now() + Math.min(300, 2 ** Math.min(9, ++worker.failures))
+    } finally {
+      worker.busy = false
+      if (this.workers.get(id) === worker && retryAt) {
+        worker.retry = setTimeout(
+          () => {
+            worker.retry = undefined
+            this.wake(id, worker)
+          },
+          Math.max(1, retryAt * 1000 - Date.now()),
+        )
+        worker.retry.unref()
+      }
+    }
   }
 
   async handle(method: string, params: unknown, family: string, target: string) {
@@ -139,6 +304,7 @@ export class MailEvents {
     const subId = 'sub_' + hash(JSON.stringify([family, eventName, accountId, from, url]))
     if (method === 'events/unsubscribe') {
       this.db.remove(kind, subId)
+      this.reconcile()
       return {}
     }
     if (!validSecret(secret))
@@ -154,9 +320,18 @@ export class MailEvents {
     let initial
     try {
       const mail = await this.manager.view(target).open(accountId)
+      try {
+        mail.eventSourceUrl()
+      } catch {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          'This account needs an allowed JMAP EventSource URL for live notifications.',
+        )
+      }
       role(await mail.mailboxes(), 'inbox')
       initial = prior?.state ?? (await baseline(mail))
-    } catch {
+    } catch (error) {
+      if (error instanceof McpError) throw error
       throw new McpError(ErrorCode.InvalidParams, 'Check access to this inbox before subscribing.')
     }
     const signing = { id: subId, url, secret }
@@ -170,8 +345,12 @@ export class MailEvents {
       throw new McpError(ErrorCode.InvalidParams, 'The connection or subscription expired.')
     if (!current && this.db.list(kind).length >= 20)
       throw new McpError(ErrorCode.InvalidParams, 'Too many active subscriptions.')
-    const lifetime = Math.min(86400, Math.max(60, Math.floor((ttlMs ?? 86400000) / 1000)))
-    const expires = now() + lifetime
+    // Respect shorter client leases. Only an explicit null requests no expiry.
+    const lifetime =
+      ttlMs === null
+        ? undefined
+        : Math.min(365 * 86400, Math.max(60, Math.floor((ttlMs ?? 30 * 86400000) / 1000)))
+    const expires = lifetime === undefined ? null : now() + lifetime
     const sub: Subscription = {
       ...signing,
       accountId,
@@ -179,6 +358,10 @@ export class MailEvents {
       verified,
       family,
       expires,
+      renewedAt: current ? new Date().toISOString() : undefined,
+      deliveredAt: current?.deliveredAt,
+      historyResetAt: current?.historyResetAt,
+      failedAt: current?.failedAt,
       revision: random(),
       state: current?.state ?? initial,
       queue: current?.queue ?? [],
@@ -188,22 +371,23 @@ export class MailEvents {
           : current?.previous,
     }
     this.db.put(kind, subId, sub, lifetime)
+    this.reconcile()
     return {
       id: subId,
-      refreshBefore: new Date(expires * 1000).toISOString(),
+      refreshBefore: expiration(sub),
       cursor: null,
       truncated: false,
     }
   }
 
   // Recheck the grant and subscription revision before every write and delivery.
-  // An in-flight poll must never resurrect an old subscription.
+  // An in-flight request must never resurrect an old subscription.
   private active(sub: Subscription) {
     if (this.stopped || this.db.get<Subscription>(kind, sub.id)?.revision !== sub.revision) return false
     if (
       !this.db.get('family', sub.family) ||
       !this.db.get('account', sub.accountId) ||
-      sub.expires <= now()
+      (sub.expires !== null && sub.expires <= now())
     ) {
       this.db.remove(kind, sub.id)
       return false
@@ -212,18 +396,24 @@ export class MailEvents {
   }
   private save(sub: Subscription) {
     if (!this.active(sub)) return false
-    this.db.put(kind, sub.id, sub, Math.max(1, sub.expires - now()))
+    this.db.put(kind, sub.id, sub, sub.expires === null ? undefined : Math.max(1, sub.expires - now()))
     return true
   }
   private async process(sub: Subscription) {
     if (!this.active(sub) || sub.queue[0]?.retryAt > now()) return
+    if (sub.queue.length) await this.deliver(sub)
+    if (sub.queue.length || !this.active(sub) || this.streams.get(sub.accountId)?.status !== 'connected')
+      return
     const mail = await this.manager.open(sub.accountId)
-    const inbox = role(await mail.mailboxes(), 'inbox')
-    if (!sub.queue.length) {
+    let inbox: string | undefined
+    while (this.active(sub)) {
+      let more = false
       try {
         const delta = await changes(mail, sub.state, 20, true)
         if (delta.newState === sub.state) return
+        more = delta.hasMoreChanges
         for (const m of delta.messages) {
+          inbox ??= role(await mail.mailboxes(), 'inbox')
           if (!delta.created.includes(m.id) || !m.mailboxIds[inbox] || m.keywords.$draft) continue
           if (sub.from && !m.from?.some((a) => a.email.toLowerCase() === sub.from)) continue
           sub.queue.push({
@@ -238,11 +428,16 @@ export class MailEvents {
       } catch (error) {
         if (!(error instanceof JmapError && error.reason === 'cannotCalculateChanges')) throw error
         sub.state = await baseline(mail)
+        sub.historyResetAt = new Date().toISOString()
         console.warn('Mail event history expired. Monitoring resumed at the current inbox state.')
       }
       // Persist the queue and checkpoint together before any network delivery.
       if (!this.save(sub)) return
+      await this.deliver(sub)
+      if (!more || sub.queue.length) return
     }
+  }
+  private async deliver(sub: Subscription) {
     while (sub.queue.length && this.active(sub)) {
       const item = sub.queue[0]
       const { eventId, timestamp, data } = item
@@ -263,34 +458,22 @@ export class MailEvents {
       if (!this.active(sub)) return
       if (status === 410) {
         this.db.remove(kind, sub.id)
+        this.reconcile()
         return
       }
       if (status === 0 || status === 408 || status === 429 || status >= 500) {
         if (++item.attempts < 5) {
-          item.retryAt = now() + 30 * 2 ** (item.attempts - 1)
+          item.retryAt = now() + 2 * 6 ** (item.attempts - 1)
           this.save(sub)
           return
         }
       }
-      if (status < 200 || status >= 300) console.warn('Mail event delivery failed with status ' + status)
+      if (status < 200 || status >= 300) {
+        sub.failedAt = new Date().toISOString()
+        console.warn('Mail event delivery failed with status ' + status)
+      } else sub.deliveredAt = new Date().toISOString()
       sub.queue.shift()
       if (!this.save(sub)) return
-    }
-  }
-  async tick() {
-    if (this.running || this.stopped) return
-    this.running = true
-    try {
-      for (const sub of this.db.list<Subscription>(kind)) {
-        if (this.stopped) break
-        try {
-          await this.process(sub)
-        } catch {
-          console.warn('Inbox monitoring paused until the next check.')
-        }
-      }
-    } finally {
-      this.running = false
     }
   }
 }

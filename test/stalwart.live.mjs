@@ -1,5 +1,6 @@
 import { test, expect } from 'bun:test'
-import { hook, rpc, notificationReceiver, checkEvent } from './events.mjs'
+import { hook, rpc, notificationReceiver, checkEvent, waitUntil } from './events.mjs'
+import { Mail } from '../src/mail.ts'
 import { lab } from './lab.mjs'
 import { start, unusedPort } from './flow.mjs'
 
@@ -86,6 +87,27 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       const sub = hook(bob.accountId, alias.email)
       const subscription = (await rpc(service.base, tokens.access_token)('events/subscribe', sub)).result
       expect(subscription.id).toBeString()
+      const status = async () =>
+        (await call('list_accounts')).accounts.find((a) => a.accountId === bob.accountId).notifications
+      await waitUntil(async () => (await status()).stream === 'connected')
+      if (process.env.TEST_JMAP_IDLE === '1') {
+        // Let the initial catch-up settle, then wait through Stalwart's first heartbeat.
+        await Bun.sleep(500)
+        const before = await status()
+        const original = Mail.prototype.call
+        let queries = 0
+        Mail.prototype.call = function (method, ...args) {
+          if (method === 'Email/changes') queries++
+          return original.call(this, method, ...args)
+        }
+        try {
+          await Bun.sleep(32000)
+          expect(queries).toBe(0)
+          expect((await status()).connectedAt).toBe(before.connectedAt)
+        } finally {
+          Mail.prototype.call = original
+        }
+      }
       const first = await call('create_draft', {
         files: [file],
         accountId: a.id,
@@ -124,17 +146,14 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
         'Checking local delivery —',
       )
       expect((await call('send_draft', envelope)).status).toBe('submitted')
-      let match
-      for (let i = 0; i < 25 && !match; i++) {
-        const search = await call('search_emails', { accountId: bob.accountId })
-        match = search.groups[0].messages[0]
-        if (!match) await Bun.sleep(600)
-      }
+      // Wait for the signed webhook before making any request to Bob's mailbox.
+      await waitUntil(() => receiver.state.events.length > 0, 15000)
+      expect((await status()).lastChangeAt).toBeString()
+      const match = (await call('search_emails', { accountId: bob.accountId })).groups[0].messages[0]
       expect(match?.from[0].email).toBe('alice-alias@example.test')
       const read = { accountId: bob.accountId, emailId: match.id }
       const received = (await call('read_email', read)).email
       expect(received.body).toContain('Checking local delivery — edited.')
-      await service.events.tick()
       expect(receiver.state.events).toHaveLength(1)
       expect(receiver.state.events[0].payload.data.emailId).toBe(match.id)
       checkEvent(receiver.state.events[0], subscription.id, sub.delivery.secret)
@@ -187,7 +206,7 @@ test('Stalwart 1.3.0 / two logins, identity aliases, draft, local submission and
       expect(batch.updated).toHaveLength(2)
       const starred = await call('search_emails', { accountId: bob.accountId, flagged: true, unread: false })
       expect(starred.groups[0].messages).toHaveLength(2)
-      await service.events.tick()
+      await Bun.sleep(1500)
       expect(receiver.state.events).toHaveLength(1)
       const reply = await call('create_draft', {
         accountId: bob.accountId,

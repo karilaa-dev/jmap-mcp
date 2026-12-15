@@ -21,7 +21,12 @@ add.addEventListener('click', async (event) => {
     status.textContent = 'Open this link in your browser to continue. ' + add.href
   }
 })
-type Linked = { username: string; error?: string; identities?: Array<{ email: string }> }
+type Linked = {
+  notifications?: { stream: string }
+  username: string
+  error?: string
+  identities?: Array<{ email: string }>
+}
 function paint(data?: Record<string, unknown>) {
   if (!Array.isArray(data?.accounts)) {
     status.textContent = 'Could not load accounts.'
@@ -47,6 +52,13 @@ function paint(data?: Record<string, unknown>) {
       aliases.append(chip)
     }
     details.append(login, aliases)
+    if (account.notifications) {
+      const alerts = document.createElement('small')
+      const stream = account.notifications.stream
+      alerts.textContent =
+        stream === 'inactive' ? 'Inbox alerts are off for this connection' : 'Inbox alerts · ' + stream
+      details.append(alerts)
+    }
     row.append(avatar, details)
     list.append(row)
   }

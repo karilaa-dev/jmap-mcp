@@ -6,7 +6,7 @@ import { config } from '../src/config.ts'
 import { chatGPTClient } from '../src/chatgpt.ts'
 import { allowed, CORE, MAIL, SUBMIT } from '../src/mail.ts'
 import { Vault, hash, random } from '../src/vault.ts'
-import { hook, checkEvent, notificationReceiver, rpc, secret } from './events.mjs'
+import { hook, checkEvent, notificationReceiver, rpc, secret, waitUntil } from './events.mjs'
 import { publicAddress, destination, publicRequest } from '../src/outbound.ts'
 import { MailEvents } from '../src/events.ts'
 import { start } from './flow.mjs'
@@ -18,6 +18,14 @@ async function fixture(run, resolveChatGPT) {
   const codes = new Map(),
     tokens = new Map()
   const state = { alias: 'sales@example.test', refresh: 0, submissions: 0 }
+  state.streams = []
+  state.changes = []
+  const push = (stream, frame) => stream.controller.enqueue(new TextEncoder().encode(frame))
+  state.send = (changed, id = 'resumable', stream = state.streams.at(-1)) => {
+    push(stream, 'event: state\r\nid: ' + id + '\r\nda')
+    push(stream, 'ta: {"@type":"StateChange",\r\ndata: "changed":' + JSON.stringify(changed) + '}\r\n\r\n')
+  }
+  state.ping = () => push(state.streams.at(-1), ': keepalive\n\nevent: ping\ndata: {"interval":30}\n\n')
   let base
   const upstream = Bun.serve({
     port: 0,
@@ -66,8 +74,34 @@ async function fixture(run, resolveChatGPT) {
           accounts: { [accountId]: { name: login, isReadOnly: false, accountCapabilities: capabilities } },
           primaryAccounts: { [MAIL]: accountId },
           apiUrl: base + '/jmap',
+          eventSourceUrl:
+            state.template === undefined
+              ? base + '/stream?types={types}&closeafter={closeafter}&ping={ping}'
+              : state.template || undefined,
           downloadUrl: base + '/download/{accountId}/{blobId}/{name}?type={type}',
         })
+      if (path === '/stream') {
+        const stream = {
+          accountId,
+          params: Object.fromEntries(new URL(req.url).searchParams),
+          accept: req.headers.get('accept'),
+          lastId: req.headers.get('last-event-id'),
+          closed: false,
+        }
+        state.streams.push(stream)
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              stream.controller = controller
+              push(stream, ': ready\n\n')
+            },
+            cancel() {
+              stream.closed = true
+            },
+          }),
+          { headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+        )
+      }
       if (path === '/download/a/blob/attachment') return new Response('fixture attachment')
       const [[method, args, tag]] = (await req.json()).methodCalls
       if (args.accountId !== accountId) return new Response(null, { status: 403 })
@@ -94,6 +128,24 @@ async function fixture(run, resolveChatGPT) {
           }
           break
         case 'Email/changes':
+          state.changes.push(args.sinceState)
+          if (state.pages?.[args.sinceState]) {
+            const page = state.pages[args.sinceState]
+            result = {
+              oldState: args.sinceState,
+              updated: [],
+              destroyed: [],
+              created: [],
+              hasMoreChanges: false,
+              ...page,
+            }
+            await state.pause
+            break
+          }
+          if (state.errorOnce) {
+            state.errorOnce = false
+            return new Response(null, { status: 503 })
+          }
           if (args.sinceState === 'invalid')
             return json({ methodResponses: [['error', { type: 'cannotCalculateChanges' }, tag]] })
           result = {
@@ -650,9 +702,21 @@ test('new-mail events verify callbacks, filter accounts, rotate secrets, persist
     expect(receiver.checks).toBe(3)
     const ignored = hook(a.id, 'somebody-else@example.test')
     expect((await subscribe(ignored)).result.id).not.toBe(result.id)
+    await waitUntil(() => s.state.changes.length >= 2)
+    expect(s.state.streams).toHaveLength(1)
+    expect(s.state.streams[0].params).toEqual({ types: 'Email', closeafter: 'no', ping: '30' })
+    expect(s.state.streams[0].accept).toBe('text/event-stream')
+    await Bun.sleep(30)
+    const reads = s.state.changes.length
     s.state.mailState = 's1'
+    s.state.ping()
+    s.state.send({ b: { Email: 's1' }, a: { Mailbox: 's1' } })
+    await Bun.sleep(60)
+    expect(s.state.changes.length).toBe(reads)
+    expect(receiver.events).toHaveLength(0)
     receiver.status = 503
-    await s.events.tick()
+    s.state.send({ a: { Email: 's1' } })
+    await waitUntil(() => s.db.get('mailSubscription', result.id).queue[0]?.attempts === 1)
     expect(receiver.events).toHaveLength(1)
     const first = receiver.events[0]
     expect(first.payload.name).toBe('email.received')
@@ -664,31 +728,221 @@ test('new-mail events verify callbacks, filter accounts, rotate secrets, persist
     })
     checkEvent(first, result.id, sub.delivery.secret)
     checkEvent(first, result.id, rotated.delivery.secret)
-    await s.events.tick()
+    s.state.send({ a: { Email: 's1' } })
     expect(receiver.events).toHaveLength(1)
     const pending = s.db.get('mailSubscription', result.id)
     expect(pending.queue[0].attempts).toBe(1)
-    pending.queue[0].retryAt = 0
-    s.db.put('mailSubscription', result.id, pending, 3600)
+    const renewed = (await subscribe({ ...rotated, ttlMs: null })).result
+    expect(renewed.refreshBefore).toBeNull()
+    expect(s.db.get('mailSubscription', result.id).queue).toEqual(pending.queue)
+    expect(s.db.get('mailSubscription', result.id).state).toBe('s1')
     receiver.status = 200
-    const restarted = new MailEvents(s.db, s.accounts, s.receiver.post)
-    await restarted.tick()
-    expect(receiver.events).toHaveLength(2)
+    await waitUntil(() => receiver.events.length === 2)
     expect(receiver.events[1].payload.eventId).toBe(first.payload.eventId)
-    await restarted.tick()
-    expect(receiver.events).toHaveLength(2)
     const unsubscribe = { ...sub, delivery: { ...sub.delivery, secret: undefined } }
     expect((await request('events/unsubscribe', unsubscribe)).result).toEqual({})
     expect((await request('events/unsubscribe', unsubscribe)).result).toEqual({})
     s.state.mailState = 's2'
-    await restarted.tick()
+    s.state.send({ a: { Email: 's2' } })
+    await waitUntil(() => s.db.list('mailSubscription')[0].state === 's2')
     expect(receiver.events).toHaveLength(2)
     await subscribe(sub)
     await s.page('/revoke', { client_id: grant.client_id, token: tokens.refresh_token })
-    s.state.mailState = 's3'
-    await restarted.tick()
+    await waitUntil(() => s.state.streams[0].closed)
     expect(s.db.list('mailSubscription')).toHaveLength(0)
     expect(receiver.events).toHaveLength(2)
+  }))
+
+async function monitor(s, options = {}) {
+  await s.signIn()
+  const [a] = s.accounts.list()
+  const grant = await s.consent(await s.begin(), false, a.id)
+  const token = await s.token(grant)
+  const request = rpc(s.base, token.access_token)
+  const sub = { ...hook(a.id), ...options }
+  const { result } = await request('events/subscribe', sub)
+  await waitUntil(() => s.state.changes.length === 1)
+  const saved = () => s.db.get('mailSubscription', result.id)
+  return { a, token, grant, sub, request, result, saved }
+}
+
+test('stream reconnect resumes at the durable checkpoint and drains every page even without another push', () =>
+  fixture(async (s) => {
+    const { saved } = await monitor(s)
+    const { state, receiver } = s
+    state.mailState = 's1'
+    state.send({ a: { Email: 's1' } })
+    await waitUntil(() => receiver.state.events.length === 1)
+    state.streams[0].controller.close()
+    state.mailState = 's3'
+    state.pages = { s1: { newState: 's2', hasMoreChanges: true } }
+    await waitUntil(() => receiver.state.events.length === 2)
+    expect(state.streams[1].lastId).toBe('resumable')
+    expect(state.changes).toEqual(['s0', 's0', 's1', 's2'])
+    expect(saved().state).toBe('s3')
+    state.send({ a: { Email: 's3' } })
+    await Bun.sleep(40)
+    expect(receiver.state.events).toHaveLength(2)
+  }))
+
+test('a state signal during an in-flight sync is retained and transient failures recover without a new event', () =>
+  fixture(async (s) => {
+    const { saved } = await monitor(s)
+    const { state } = s
+    state.pages = { s0: { newState: 's1' } }
+    let resume
+    state.pause = new Promise((resolve) => (resume = resolve))
+    state.send({ a: { Email: 's1' } })
+    await waitUntil(() => state.changes.length === 2)
+    state.errorOnce = true
+    state.mailState = 's2'
+    state.send({ a: { Email: 's2' } })
+    await Bun.sleep(20)
+    resume()
+    await waitUntil(() => saved().state === 's2')
+    expect(s.receiver.state.events).toHaveLength(1)
+    expect(state.changes).toEqual(['s0', 's0', 's1', 's1'])
+  }))
+
+test('subscription refresh preserves its identity after OAuth rotation and reports only this grant', () =>
+  fixture(async (s) => {
+    const { a, token, grant, sub, result, saved } = await monitor(s, { ttlMs: 90000 })
+    expect(Date.parse(result.refreshBefore) - Date.now()).toBeLessThanOrEqual(90000)
+    const refreshed = await s.token({
+      client_id: grant.client_id,
+      grant_type: 'refresh_token',
+      refresh_token: token.refresh_token,
+      resource: grant.resource,
+    })
+    const request = rpc(s.base, refreshed.access_token)
+    const renewal = (await request('events/subscribe', { ...sub, ttlMs: undefined })).result
+    expect(renewal.id).toBe(result.id)
+    expect(Date.parse(renewal.refreshBefore) - Date.now()).toBeGreaterThan(29 * 86400000)
+    const info = async (access) => {
+      const { client, call } = await s.mcp(access)
+      try {
+        return (await call('list_accounts')).accounts[0].notifications
+      } finally {
+        await client.close()
+      }
+    }
+    const current = await info(refreshed.access_token)
+    expect(current.stream).toBe('connected')
+    expect(current.subscriptions).toHaveLength(1)
+    expect(current.subscriptions[0].filter).toBe('all')
+    expect(current.subscriptions[0].lastRenewedAt).toBeString()
+    const dashboard = await s.page('/accounts')
+    expect(dashboard.text).toContain('Inbox alerts · connected')
+    expect(dashboard.text).toContain('Last renewal')
+    expect(dashboard.text).not.toContain(saved().url)
+    expect(await (await fetch(s.base + '/accounts')).text()).not.toContain('Inbox alerts')
+
+    expect(current.subscriptions[0].refreshBefore).toBe(renewal.refreshBefore)
+    expect(JSON.stringify(current)).not.toContain(saved().secret)
+    expect(JSON.stringify(current)).not.toContain(saved().url)
+    const other = await s.token(await s.consent(await s.begin(), false, a.id))
+    expect((await info(other.access_token)).subscriptions).toEqual([])
+    const perpetual = (await request('events/subscribe', { ...sub, ttlMs: null })).result
+    expect(perpetual.refreshBefore).toBeNull()
+    expect(saved().expires).toBeNull()
+    expect(s.state.streams).toHaveLength(1)
+    s.db.remove('account', a.id)
+    await waitUntil(() => s.state.streams[0].closed)
+    expect(saved()).toBeUndefined()
+  }))
+
+test('startup restores the delivery queue, catches up offline changes and expires the last subscription', () =>
+  fixture(async (s) => {
+    const { saved } = await monitor(s)
+    s.receiver.state.status = 503
+    s.state.mailState = 's1'
+    s.state.send({ a: { Email: 's1' } })
+    await waitUntil(() => saved().queue[0]?.attempts === 1)
+    s.events.close()
+    const stored = saved()
+    stored.expires = Math.floor(Date.now() / 1000) + 2
+    stored.queue[0].retryAt = 0
+    s.db.put('mailSubscription', stored.id, stored, 2)
+    s.state.mailState = 's2'
+    s.receiver.state.status = 200
+    const restarted = new MailEvents(s.db, s.accounts, s.receiver.post)
+    try {
+      restarted.start()
+      await waitUntil(() => s.receiver.state.events.length === 3)
+      const [first, retry, next] = s.receiver.state.events
+      expect(retry.payload.eventId).toBe(first.payload.eventId)
+      expect(next.payload.eventId).not.toBe(first.payload.eventId)
+      await waitUntil(() => s.state.streams[1].closed)
+      expect(saved()).toBeUndefined()
+    } finally {
+      restarted.close()
+    }
+  }))
+
+test('streams isolate accounts and stop independently on callback removal and unsubscribe', () =>
+  fixture(async (s) => {
+    await s.signIn()
+    await s.signIn('bob')
+    const [a, b] = s.accounts.list()
+    const token = await s.token(await s.consent(await s.begin()))
+    const request = rpc(s.base, token.access_token)
+    const sub = hook(a.id)
+    const other = hook(b.id)
+    await request('events/subscribe', sub)
+    await request('events/subscribe', other)
+    await waitUntil(() => s.state.changes.length === 2)
+    expect(s.state.streams).toHaveLength(2)
+    const alice = s.state.streams.find((stream) => stream.accountId === 'a')
+    const bob = s.state.streams.find((stream) => stream.accountId === 'b')
+    s.state.mailState = 's1'
+    s.receiver.state.status = 410
+    s.state.send({ a: { Email: 's1' } }, 'a1', alice)
+    await waitUntil(() => alice.closed)
+    expect(s.db.list('mailSubscription').map((x) => x.accountId)).toEqual([b.id])
+    s.receiver.state.status = 200
+    s.state.send({ b: { Email: 's1' } }, 'b1', bob)
+    await waitUntil(() => s.receiver.state.events.length === 2)
+    expect(s.receiver.state.events.map((e) => e.payload.data.accountId)).toEqual([a.id, b.id])
+    await request('events/unsubscribe', other)
+    await waitUntil(() => bob.closed)
+    expect(s.db.list('mailSubscription')).toHaveLength(0)
+  }))
+
+test('expired provider history is visible and a permanent delivery failure does not block later mail', () =>
+  fixture(async (s) => {
+    const { saved } = await monitor(s)
+    const sub = saved()
+    sub.state = 'invalid'
+    s.db.put('mailSubscription', sub.id, sub, 300)
+    s.state.mailState = 's1'
+    s.state.send({ a: { Email: 's1' } })
+    await waitUntil(() => saved()?.historyResetAt)
+    expect(saved().state).toBe('s1')
+    expect(s.receiver.state.events).toHaveLength(0)
+    s.receiver.state.status = 413
+    s.state.mailState = 's2'
+    s.state.send({ a: { Email: 's2' } })
+    await waitUntil(() => saved()?.failedAt)
+    expect(saved().queue).toHaveLength(0)
+    s.receiver.state.status = 200
+    s.state.mailState = 's3'
+    s.state.send({ a: { Email: 's3' } })
+    await waitUntil(() => saved()?.deliveredAt)
+    expect(s.receiver.state.events).toHaveLength(2)
+  }))
+
+test('subscriptions require an advertised EventSource on an allowed origin', () =>
+  fixture(async (s) => {
+    await s.signIn()
+    const [a] = s.accounts.list()
+    const token = await s.token(await s.consent(await s.begin()))
+    for (const template of [null, 'https://untrusted.invalid/stream']) {
+      s.state.template = template
+      const res = await rpc(s.base, token.access_token)('events/subscribe', hook(a.id))
+      expect(res.error.message).toContain('EventSource')
+    }
+    expect(s.receiver.state.checks).toBe(0)
+    expect(s.state.streams).toHaveLength(0)
   }))
 
 test('change checkpoints stay account-specific and signal expired server history', () =>

@@ -47,3 +47,11 @@ export function rpc(base, token) {
     return res.json()
   }
 }
+
+export async function waitUntil(check, timeout = 3000) {
+  const deadline = Date.now() + timeout
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for ' + check)
+    await Bun.sleep(15)
+  }
+}

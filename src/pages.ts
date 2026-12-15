@@ -6,6 +6,7 @@ import { type Login, Accounts, beginLogin } from './mail.ts'
 import { type Consent, OAuth, cookie, cookieName, chatGPT } from './oauth.ts'
 import { type Address, read, download, id } from './messages.ts'
 import { filename } from './files.ts'
+import type { MailEvents } from './events.ts'
 import { Vault, hash, random } from './vault.ts'
 
 const escape = (s: string) =>
@@ -21,8 +22,30 @@ function page(heading: string, body: string) {
     <body><main><header><img src="/icon.svg" alt="" width="36" height="36">JMAP Mail</header>
     <h1>${heading}</h1>${body}</main></body></html>`
 }
+// This view is available only after owner sign-in. MCP callers see only
+// subscriptions created under their own OAuth grant.
+function notifications({ stream, subscriptions }: ReturnType<MailEvents['status']>) {
+  if (!subscriptions.length) return '<small class="monitor">Inbox alerts are off</small>'
+  const date = (iso: string) => escape(iso.slice(0, 16).replace('T', ' ')) + ' UTC'
+  const details = subscriptions.map((s) =>
+    [
+      s.filter === 'all' ? 'All new inbox mail' : 'Filtered by sender',
+      s.refreshBefore ? 'Renew by ' + date(s.refreshBefore) : 'No scheduled expiry',
+      s.lastRenewedAt && 'Last renewal ' + date(s.lastRenewedAt),
+      s.lastDeliveredAt && 'Last webhook accepted ' + date(s.lastDeliveredAt),
+      s.pending > 0 && s.pending + ' pending',
+      s.syncRetrying && 'Retrying mail synchronization',
+      s.lastFailedAt && 'Delivery failed ' + date(s.lastFailedAt),
+      s.historyResetAt && 'History unavailable before ' + date(s.historyResetAt),
+    ]
+      .filter(Boolean)
+      .join('<br>'),
+  )
+  return `<details class="monitor"><summary>Inbox alerts · ${stream}</summary>${details.map((d) => '<small>' + d + '</small>').join('')}</details>`
+}
+
 type Flow = { login: Login; browser: string; owner: boolean; session?: string; returnTo?: string }
-export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
+export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth, events: MailEvents) {
   const router = Router()
   const get = (req: Request, key: string) => parseCookie(req.headers.cookie ?? '')[cookieName(c, key)] ?? ''
   const session = (req: Request) => (db.get('session', get(req, 'session')) ? get(req, 'session') : '')
@@ -138,6 +161,7 @@ export function pages(c: Config, db: Vault, accounts: Accounts, oauth: OAuth) {
           addresses = escape(explain(e))
         }
         return `<li><div class="row"><strong>${escape(a.username)}</strong><small>${escape(new URL(a.origin).host)}</small></div><div class="aliases">${addresses}</div>
+        ${notifications(events.status(null, a.id))}
         <details><summary>Disconnect</summary><p>All connected clients will lose access to this account. Your email will stay on the mail server.</p>
         ${form('unlink', `<button class="danger" name="id" value="${a.id}">Disconnect account</button>`, 'Disconnect ' + a.username)}</details></li>`
       }),

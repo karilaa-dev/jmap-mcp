@@ -1,6 +1,6 @@
 # JMAP Mail for ChatGPT
 
-Connect ChatGPT or another MCP client to your JMAP email accounts. Search across inboxes, review conversations, edit drafts, and reply with attachments from the address that received a message. Subscribe to new mail in supported ChatGPT conversations. JMAP Mail uses Streamable HTTP and OAuth with PKCE. The server and tests run on Bun 1.4.5 and have been tested with Stalwart 1.3.0.
+Connect ChatGPT or another MCP client to your JMAP email accounts. Search across inboxes, review conversations, edit drafts, and reply with attachments from the address that received a message. Get new inbox alerts over JMAP EventSource in supported ChatGPT conversations. JMAP Mail uses Streamable HTTP and OAuth with PKCE. The server and tests run on Bun 1.4.5 and have been tested with Stalwart 1.3.0.
 
 **Each deployment has one owner.** Sign in to the account dashboard with your primary login on the first configured provider. You can then link other accounts through separate OAuth sign-ins. JMAP Mail uses the primary JMAP Mail account for each login. Shared mailboxes available through the same JMAP session are not linked automatically.
 
@@ -67,11 +67,13 @@ Open `https://mcp.example.com/accounts` and sign in with Stalwart. The first sig
 
 Each individual connection can access only its selected account. The `get_profile` tool returns a stable profile ID and advertises `openai/profile` metadata. See OpenAI's guides to [connecting a custom MCP server](https://developers.openai.com/plugins/deploy/connect-chatgpt/) and [supporting multiple accounts](https://developers.openai.com/plugins/build/auth/#support-multiple-accounts).
 
-### Upgrading to 0.3.0
+### Upgrading to 0.4.0
 
-Keep the database, encryption key, Stalwart OAuth client, permissions, and deployment settings. Check that `GET /healthz` reports version `0.3.0`. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **JMAP Mail → Refresh**, review the updated tools, and start a new conversation. See [OpenAI's refresh instructions](https://developers.openai.com/plugins/deploy/connect-chatgpt/#refresh-metadata).
+Keep the database, encryption key, Stalwart OAuth client, permissions, and deployment settings. Check that `GET /healthz` reports version `0.4.0`. Active subscriptions from 0.3.0 resume automatically with the same deadlines, checkpoints, and queued deliveries. No new environment variables, OAuth scopes, or incoming webhook routes are required. Open **Inbox alerts** on the signed-in `/accounts` page to check each connection.
 
-The server now advertises 17 tools and the `email.received` event. **Refresh before sending.** The `send_draft` tool requires the exact `draftVersion` from the saved draft. Existing drafts can be reviewed with `read_email` to get this value. An existing read-only connection remains read-only.
+If upgrading from 0.2.x or earlier, refresh the tools before sending mail. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **JMAP Mail → Refresh**, review the updated tools, and start a new conversation. See [OpenAI's refresh instructions](https://developers.openai.com/plugins/deploy/connect-chatgpt/#refresh-metadata).
+
+The server advertises 17 tools and the `email.received` event. The `send_draft` tool requires the exact `draftVersion` from the saved draft. Existing drafts can be reviewed with `read_email` to get this value. An existing read-only connection remains read-only.
 
 ### Upgrading from 0.1.x
 
@@ -118,7 +120,7 @@ Ask ChatGPT to “Show my email accounts.” In the widget, select **Add account
 
 | Tool                                           | What it does                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_profile`, `list_accounts`                 | Show the authenticated profile, linked accounts, permissions, and current sender identities.                                                    |
+| `get_profile`, `list_accounts`                 | Show the authenticated profile, linked accounts, permissions, sender identities, and inbox alert status.                                        |
 | `list_mailboxes`                               | List folders, their roles, and message counts.                                                                                                  |
 | `search_emails`                                | Search by text, body, subject, date, folder, sender, To, Cc, Bcc, attachment presence, star, or read status. Results are paginated per account. |
 | `read_email`, `get_thread`                     | Read a message with attachment details or get a page of thread summaries. Reading leaves the read flag unchanged.                               |
@@ -151,11 +153,19 @@ Upload a file in the conversation, then ask ChatGPT to attach it. Draft tools ac
 
 In an eligible cloud conversation, ask ChatGPT to monitor one linked inbox. [MCP Events](https://developers.openai.com/plugins/build/mcp-events/) availability depends on the client and workspace. Each `email.received` subscription requires an `accountId` and can filter by an exact `from` address. The sender filter matches the From header, which does not prove the sender's identity. Ask ChatGPT to stop monitoring to unsubscribe.
 
-JMAP Mail checks JMAP changes every 30 seconds while subscribed. It reports newly created messages still in the Inbox at check time. Moving existing messages, marking them read, and saving drafts do not produce new-mail alerts. The server verifies the public HTTPS callback and signs deliveries. Events contain opaque account, email and thread IDs, a private message link, and event metadata. The client can request content separately. No monitoring begins on installation.
+JMAP Mail opens one persistent [JMAP EventSource](https://www.rfc-editor.org/rfc/rfc8620.html#section-7.3) stream for each account with an active subscription. All aliases delivering to the same Inbox are covered. No monitoring begins on installation. The connector never polls idle mailboxes. [Stalwart](https://stalw.art/docs/http/jmap/push/) sends a keep-alive after 30 idle seconds. The keep-alive causes no mail requests. Your mail server's reverse proxy must allow the authenticated `text/event-stream` response to pass through without buffering. A provider must advertise an `eventSourceUrl` on an allowed origin to accept new subscriptions.
 
-The encrypted database stores up to 20 subscriptions, signing secrets, checkpoints, and pending event IDs and links. Clients renew subscriptions before expiry, typically within 24 hours. Revoking the connection or unlinking the account stops delivery. Transient failures receive up to five attempts with the same event ID. Delivery can be delayed or missed if the provider discards change history, the client stops renewing, or delivery fails repeatedly. There is no event replay.
+An Email state change triggers `Email/changes` from the saved checkpoint. JMAP Mail also catches up after opening or reopening a stream, including after a restart or token refresh. It processes all pages and saves each checkpoint together with pending deliveries. Only newly created messages still in the Inbox qualify. Moving existing mail, marking it read, and saving drafts do not trigger new-mail alerts.
 
-For a scheduled check, use `changes_since` once without a cursor. Keep the returned cursor per account, then pass it to subsequent calls. Process every page while `hasMoreChanges` is true and save the latest cursor. Changes cover **all folders**. Use `mailboxIds` from each summary and the Inbox ID from `list_mailboxes` to identify new inbox mail. If `resetRequired` is true, use `search_emails` to recover missed messages and continue from the returned checkpoint. The client must supply the schedule and store the cursor.
+The server verifies the public HTTPS callback and signs deliveries. Events contain opaque account, email and thread IDs, a private message link, and event metadata. The client can request content separately. The encrypted database stores up to 20 subscriptions, signing secrets, checkpoints, pending events and delivery timestamps. Transient delivery failures receive up to five attempts with the same event ID, even without another incoming message.
+
+#### Checking delivery and renewal
+
+- Expand **Inbox alerts** on the owner dashboard to see all active subscriptions. Ask ChatGPT to check `list_accounts` for the current connection's `notifications`. A connected stream confirms the upstream connection. **Last webhook accepted** records a successful response from the receiver. The client controls when it displays a notification.
+- [ChatGPT renews expiring subscriptions](https://developers.openai.com/plugins/build/mcp-events/#refresh-a-subscription) by calling `events/subscribe` again before `refreshBefore`. The updated deadline and `lastRenewedAt` appear after the request. The default lease is 30 days if the client omits `ttlMs`. Explicit durations range from one minute to one year. An explicit `ttlMs: null` grants no scheduled expiration. Revoking access, losing the OAuth grant, unlinking the account, or unsubscribing stops monitoring.
+- If a stream stays in **reconnecting**, check the provider's sign-in and streaming proxy. A history reset, permanent webhook failure, or expired subscription can leave gaps. Use `search_emails` to review that period. An expired subscription must be created again. There is no MCP event replay.
+
+For clients without push support, use `changes_since` once without a cursor. Keep the returned cursor per account, then pass it to subsequent calls. Process every page while `hasMoreChanges` is true and save the latest cursor. Changes cover **all folders**. Use `mailboxIds` from each summary and the Inbox ID from `list_mailboxes` to identify new inbox mail. If `resetRequired` is true, use `search_emails` to recover missed messages and continue from the returned checkpoint. The client stores the cursor and decides when to check.
 
 ### Sender aliases
 
@@ -220,4 +230,4 @@ bun run test:stalwart
 
 The Stalwart integration test requires Docker. It starts a temporary Stalwart 1.3.0 instance on a random local port, creates two accounts under `example.test`, and signs in through the OAuth login form API. The MCP client checks profile isolation, token refresh, delivery between aliases, attachment round trips, versioned edits, forwarding, batch operations, change checkpoints and signed notifications. ChatGPT file downloads and webhook responses use test fixtures. The test removes the container when it finishes. No personal credentials are required.
 
-Run `TEST_CHATGPT_CIMD=1 bun run test:stalwart` to use the live ChatGPT client document for the first connection and DCR for the second. Only the public metadata fetch goes to ChatGPT. The OAuth client and both mailboxes run locally.
+Run `TEST_CHATGPT_CIMD=1 bun run test:stalwart` to use the live ChatGPT client document for the first connection and DCR for the second. Add `TEST_JMAP_IDLE=1` to verify that a 32-second idle period spans a heartbeat without any change queries, then confirm a signed webhook arrives for alias mail. Only the public metadata fetch goes to ChatGPT. The OAuth client and both mailboxes run locally.

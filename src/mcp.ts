@@ -174,13 +174,18 @@ export async function mcp(
     tool(
       'list_accounts',
       'List email accounts',
-      'List linked email accounts and their current sender addresses, including aliases. Show the account widget when asked to add an account. For separate profiles, add each account in the JMAP Mail settings in ChatGPT.',
+      'List linked email accounts and their aliases, sender addresses and inbox notification status for this connection. Show the account widget when asked to add an account. For separate profiles, add each account in the JMAP Mail settings in ChatGPT.',
       z.object({}),
       READ,
       async () => {
         const linked = await Promise.all(
           accounts.list().map(async (a) => {
-            const info = { accountId: a.id, username: a.username, provider: a.provider }
+            const info = {
+              accountId: a.id,
+              username: a.username,
+              provider: a.provider,
+              notifications: events.status(family, a.id),
+            }
             try {
               const mail = await accounts.open(a.id)
               const identities = await mail.identities()

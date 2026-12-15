@@ -11,6 +11,7 @@ export const now = () => Math.floor(Date.now() / 1000)
 // Random bearer credentials are lookup keys only. The encrypted value is bound
 // to its row, so swapping two accounts or changing an expiry breaks authentication.
 export class Vault {
+  private removeListeners = new Set<(kind: string) => void>()
   private db: Database
   private key: Buffer
   constructor(c: Config) {
@@ -71,9 +72,20 @@ export class Vault {
       .all(kind, now())
       .map((row) => this.read<T>(kind, row))
   }
+  expiresAt(kind: string, id: string) {
+    const row = this.db
+      .query('SELECT expires FROM records WHERE kind=? AND id=? AND expires>?')
+      .get(kind, hash(id), now()) as { expires: number } | null
+    return row?.expires
+  }
+  onRemove(listener: (kind: string) => void) {
+    this.removeListeners.add(listener)
+    return () => this.removeListeners.delete(listener)
+  }
   remove(kind: string, id?: string) {
     if (id === undefined) this.db.query('DELETE FROM records WHERE kind=?').run(kind)
     else this.db.query('DELETE FROM records WHERE kind=? AND id=?').run(kind, hash(id))
+    for (const listener of this.removeListeners) listener(kind)
   }
   take<T>(kind: string, id: string) {
     const row = this.db
